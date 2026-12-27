@@ -999,13 +999,30 @@ class HomeOverlay(QWidget):
             w = item.widget()
             if w:
                 w.deleteLater()
+        # First include any user shortcuts from ~/Desktop/*.desktop so your Home Screen shows YOUR shortcuts!
+        chosen = []
+        used = set()
+        desk_dir = Path.home() / "Desktop"
+        if desk_dir.is_dir():
+            for f in sorted(desk_dir.glob("*.desktop")):
+                cp = configparser.ConfigParser(interpolation=None)
+                try:
+                    cp.read(f, encoding="utf-8")
+                    e = cp["Desktop Entry"]
+                    nm = e.get("Name", "").strip()
+                    ex = re.sub(r"\s+%[fFuUdDnNickvm]", "", e.get("Exec", "").strip()).strip()
+                    if nm and ex and nm not in used:
+                        chosen.append({"name": nm, "exec": ex, "icon": e.get("Icon", "").strip(), "terminal": e.get("Terminal", "false").lower() == "true"})
+                        used.add(nm)
+                except Exception:
+                    pass
         featured_keys = [
             "OrcaSlicer", "Touch Settings", "Keyboard Settings", "Firefox",
             "Chromium", "Thunar", "Terminal", "VS Code",
         ]
-        chosen = []
-        used = set()
         for fk in featured_keys:
+            if len(chosen) >= 8:
+                break
             m = next((a for a in self.all_apps if fk.lower() in a["name"].lower() and a["name"] not in used), None)
             if m:
                 chosen.append(m)

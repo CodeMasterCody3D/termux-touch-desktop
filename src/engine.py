@@ -944,13 +944,18 @@ def set_ui_mode(mode: str) -> str:
     cfg = load_config()
     cfg["ui_mode"] = mode
     save_config(cfg)
+    env = get_xfce_dbus_env()
     setup_touch_panels(cfg)
     if mode == "phone":
+        # Transform desktop into clean Phone Home Screen (hide raw XFCE desktop icons behind One UI Home!)
+        xfconf_set("xfce4-desktop", "/desktop-icons/style", 0, env=env, vtype="int")
         start_android_shell()
-        return "Switched to Phone Mode (Android Nav + Home + Recents)"
+        return "Switched to Phone Mode (One UI Home Screen + Android Nav + Recents)"
     else:
+        # Transform back into a normal Linux Desktop (restore XFCE desktop icons + Desktop Taskbar!)
+        xfconf_set("xfce4-desktop", "/desktop-icons/style", 2, env=env, vtype="int")
         stop_android_shell()
-        return "Switched to Desktop Mode (Taskbar with Phone Mode button)"
+        return "Switched to Desktop Mode (Normal Desktop Icons + Taskbar with Phone Mode button)"
 
 
 def restore_backup() -> str:

@@ -491,6 +491,7 @@ class TextBoxTapWatcher(QThread):
 
 
 ROWS_ALPHA = [
+    ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
     ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
     ["a", "s", "d", "f", "g", "h", "j", "k", "l"],
     ["SHIFT", "z", "x", "c", "v", "b", "n", "m", "BACK"],
@@ -545,8 +546,8 @@ class SwypeKeyCanvas(QWidget):
             y = r_idx * (row_h + gap_y)
             weights = [1.55 if k in ("SHIFT", "BACK", "SYM1", "SYM2") else 1.0 for k in row]
             total_w_units = sum(weights)
-            # Slight side inset for 9-key middle alpha row (true QWERTY stagger!)
-            inset = (w * 0.045) if (self.kbd.layer == 0 and r_idx == 1) else 0.0
+            # Slight side inset for 9-key middle alpha row (row 2 now that row 0 is 1-0!)
+            inset = (w * 0.045) if (self.kbd.layer == 0 and r_idx == 2) else 0.0
             avail_w = w - inset * 2 - gap_x * (len(row) - 1)
             x = inset
             for k, wt in zip(row, weights):
@@ -574,9 +575,10 @@ class SwypeKeyCanvas(QWidget):
     def _to_norm_qwerty(self, pt: QPointF) -> Tuple[float, float]:
         w = max(1.0, float(self.width()))
         h = max(1.0, float(self.height()))
-        # Map canvas coordinates into normalized [0..9] x [0..2] QWERTY coordinate space
+        # Row 0 is the 1-0 number row (top 25%); map rows 1..3 (q-p, a-l, z-m) into [0..2] QWERTY y-space
         nx = (pt.x() / w) * 9.5 - 0.25
-        ny = (pt.y() / h) * 2.5 - 0.25
+        alpha_y = max(0.0, (pt.y() - h * 0.25) / max(1.0, h * 0.75))
+        ny = alpha_y * 2.5 - 0.25
         return nx, ny
 
     def paintEvent(self, ev):
@@ -800,15 +802,17 @@ class TouchKeyboard(QWidget):
         self.sugg_lay.setSpacing(6)
         self.root_lay.addWidget(self.sugg_bar)
 
-        # Row 1: Utility + Dedicated Arrow Keys + Talk-to-Text Mic (🎤) + Hide (⌄)
+        # Row 1: Utility + Dedicated Arrow Keys + Settings (⚙) + Talk-to-Text (Mic) + Hide (⌄)
         util_row = QHBoxLayout()
         util_row.setSpacing(4)
         self.btn_ctrl = self._make_key("Ctrl", "UtilKey", checkable=True, cb=self._toggle_ctrl)
         self.btn_alt = self._make_key("Alt", "UtilKey", checkable=True, cb=self._toggle_alt)
         self.btn_hacker = self._make_key(">_", "UtilKey", checkable=True, cb=self._toggle_hacker_mode)
         self.btn_hacker.setToolTip("Switch between Swype Keyboard and Full Hacker's Keyboard")
+        self.btn_kbd_cfg = self._make_key("⚙", "UtilKey", cb=self._open_kbd_settings)
+        self.btn_kbd_cfg.setToolTip("Open Keyboard Settings")
         self.btn_mic = self._make_key("Mic", "MicKey", checkable=True, cb=self._start_voice_dictation)
-        util_items = [
+        self.util_btns = [
             self._make_key("Esc", "UtilKey", cb=lambda: send_x11_key("Escape")),
             self._make_key("Tab", "UtilKey", cb=lambda: send_x11_key("Tab")),
             self.btn_ctrl,
@@ -818,10 +822,11 @@ class TouchKeyboard(QWidget):
             self._make_key("▲", "ArrowKey", cb=lambda: send_x11_key("Up", self._mods())),
             self._make_key("▼", "ArrowKey", cb=lambda: send_x11_key("Down", self._mods())),
             self._make_key("▶", "ArrowKey", cb=lambda: send_x11_key("Right", self._mods())),
+            self.btn_kbd_cfg,
             self.btn_mic,
             self._make_key("⌄", "HideKey", cb=self.hide_keyboard),
         ]
-        for b in util_items:
+        for b in self.util_btns:
             b.setMinimumHeight(40)
             util_row.addWidget(b, 1)
         self.root_lay.addLayout(util_row)
@@ -837,19 +842,20 @@ class TouchKeyboard(QWidget):
         self.body_stack.addWidget(self._build_hacker_page())
         self.root_lay.addWidget(self.body_stack, 1)
 
-        # Bottom bar (shown in Swype & Emoji modes; hidden in Hacker's Keyboard since it has its own full 5th row!)
+        # Bottom bar matching Android Gboard exact layout: ?123 | , | 😊 | [Wide Tall Space] | . | ↵
         self.bot_bar = QWidget()
         bot_row = QHBoxLayout(self.bot_bar)
         bot_row.setContentsMargins(0, 0, 0, 0)
-        bot_row.setSpacing(5)
+        bot_row.setSpacing(6)
         self.btn_sym = self._make_key("?123", "SpecKey", cb=self._toggle_sym)
-        self.btn_emoji = self._make_key("😊", "SpecKey", cb=self._toggle_emoji)
         btn_comma = self._make_key(",", "Key", cb=lambda: self._emit_char(","))
+        self.btn_emoji = self._make_key("😊", "SpecKey", cb=self._toggle_emoji)
         btn_space = SwypeSpaceBar(self._on_space, lambda direction: send_x11_key(direction, self._mods()))
         btn_dot = self._make_key(".", "Key", cb=lambda: self._emit_char("."))
         btn_enter = self._make_key("↵", "EnterKey", cb=self._on_enter)
-        for b, stretch in [(self.btn_sym, 2), (self.btn_emoji, 1), (btn_comma, 1), (btn_space, 5), (btn_dot, 1), (btn_enter, 2)]:
-            b.setMinimumHeight(52)
+        self.bot_btns = [self.btn_sym, btn_comma, self.btn_emoji, btn_space, btn_dot, btn_enter]
+        for b, stretch in [(self.btn_sym, 2), (btn_comma, 1), (self.btn_emoji, 1), (btn_space, 6), (btn_dot, 1), (btn_enter, 2)]:
+            b.setMinimumHeight(56)
             bot_row.addWidget(b, stretch)
         self.root_lay.addWidget(self.bot_bar)
 
@@ -1279,22 +1285,38 @@ class TouchKeyboard(QWidget):
         if self.isVisible():
             self.show_keyboard()
 
+    def _open_kbd_settings(self):
+        self.hide_keyboard()
+        subprocess.Popen(
+            [str(Path.home() / ".local/bin/touch-keyboard-settings")],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
     def _effective_kbd_height(self, sw: int, sh: int) -> int:
-        # Resolution-proportional fixed height: scales cleanly from 600p (180% X11 scale) to 1080p (100% X11 scale)!
+        # Resolution-proportional fixed height with room for Gboard 1-0 number row + tall bottom spacebar!
         if sw > sh:
-            base_land = int(self.kbd_cfg.get("landscape_height", 240))
+            base_land = int(self.kbd_cfg.get("landscape_height", 260))
             scale = max(1.0, min(1.8, sh / 600.0))
-            return min(int(sh * 0.45), int(round(base_land * scale)))
-        base_port = int(self.kbd_cfg.get("portrait_height", 382))
-        scale = max(1.0, min(1.8, sw / 600.0))
-        return min(int(sh * 0.36), int(round(base_port * scale)))
+            return min(int(sh * 0.48), int(round(base_land * scale)))
+        base_port = int(self.kbd_cfg.get("portrait_height", 420))
+        scale = max(1.0, min(1.85, sw / 600.0))
+        return min(int(sh * 0.40), int(round(base_port * scale)))
 
     def show_keyboard(self):
         sw, sh = self._screen_size()
         self.nav_height = _read_live_nav_height(sw, sh)
         kh = self._effective_kbd_height(sw, sh)
-        # Re-apply DPI-scaled stylesheet so utility/spacebar/suggestion fonts match 1080p vs 600p cleanly!
-        self._apply_style(scale=max(1.0, min(1.75, sw / 600.0)))
+        scale = max(1.0, min(1.75, sw / 600.0))
+        # Scale utility bar & bottom spacebar heights proportionally so Spacebar is tall & chunky at 1080p!
+        util_h = int(round(38 * scale))
+        bot_h = int(round(56 * scale))
+        for b in self.util_btns:
+            b.setFixedHeight(util_h)
+        for b in self.bot_btns:
+            b.setFixedHeight(bot_h)
+        self._apply_style(scale=scale)
         y = max(60, sh - self.nav_height - kh)
         self.setFixedSize(sw, kh)
         self.move(0, y)
