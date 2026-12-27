@@ -452,18 +452,7 @@ class TextBoxTapWatcher(QThread):
                 # Ignore drags/scrolls (>12px movement) so scrolling NEVER pops up the keyboard!
                 if not in_kbd and not in_nav and drag_dist <= 12.0:
                     wcls = _active_window_class()
-                    # Hyperbolic Harness has its own exact editable-widget hook (touch_mode.py) so
-                    # read-only chat text NEVER triggers the keyboard via I-beam cursor guessing!
-                    if any(k in wcls for k in ("native_trainer_desktop", "pi-harness", "hyperbolic")):
-                        now = time.monotonic()
-                        if kvis and (now - last_open) > 0.65 and (now - last_hide) > 0.45:
-                            # Let touch_mode.py open it if an editable box was tapped; otherwise hide if tapped high up
-                            if ry.value < int(sh * 0.45):
-                                last_hide = now
-                                self.outside_tapped.emit()
-                        was_pressed = pressed
-                        time.sleep(0.05)
-                        continue
+                    is_harness = any(k in wcls for k in ("native_trainer_desktop", "pi-harness", "hyperbolic"))
 
                     img_ptr = xfixes.XFixesGetCursorImage(dpy)
                     is_text = False
@@ -477,6 +466,11 @@ class TextBoxTapWatcher(QThread):
                         x11.XFree(img_ptr)
                     if not is_text and ry.value > 50 and any(tc in wcls for tc in TERMINAL_CLASSES):
                         is_text = True
+
+                    # In Hyperbolic Harness, ignore I-beam taps in the upper read-only chat transcript (<52% height)
+                    # while allowing clean taps in the lower composer typing box (>=52% height)!
+                    if is_harness and is_text and ry.value < int(sh * 0.52):
+                        is_text = False
 
                     now = time.monotonic()
                     if is_text:

@@ -202,6 +202,18 @@ def compute_dynamic_app_scale(exe_name: str, screen_w: int) -> Optional[float]:
 
 def launch_command(cmd_str: str, in_terminal: bool = False) -> None:
     env = engine.get_xfce_dbus_env()
+    env.setdefault("XDG_RUNTIME_DIR", "/tmp")
+    # Load unified Touch Desktop DPI/scaling vars so launched Qt/GTK apps scale cleanly
+    env_sh = Path.home() / ".config" / "touch-desktop" / "env.sh"
+    if env_sh.is_file():
+        try:
+            for line in env_sh.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line.startswith("export ") and "=" in line:
+                    k, v = line[7:].split("=", 1)
+                    env[k.strip()] = v.strip().strip('"').strip("'")
+        except Exception:
+            pass
     try:
         parts = shlex.split(cmd_str)
     except Exception:
@@ -212,6 +224,11 @@ def launch_command(cmd_str: str, in_terminal: bool = False) -> None:
     # If running inside Debian PRoot, strip `pdrun` wrapper (pdrun refuses to run under PRoot!)
     # and attach the Freedreno/OpenGL 4.6 GPU environment so OrcaSlicer/PrusaSlicer launch cleanly!
     exe_base = os.path.basename(parts[0])
+    if exe_base in ("gui", "tx11start", "tx11stop", "termux-x11") and os.path.exists("/usr/bin/python3"):
+        arun_bin = shutil.which("arun") or str(Path.home() / ".local" / "bin" / "arun")
+        if os.path.exists(arun_bin):
+            parts = [arun_bin] + parts
+            exe_base = os.path.basename(parts[0])
     if exe_base == "pdrun" and os.path.exists("/usr/bin/python3"):
         parts = parts[1:]
         while parts and parts[0] in ("--root", "--nogpu"):
@@ -312,19 +329,44 @@ def get_open_windows() -> List[Dict[str, str]]:
     return list(reversed(results))
 
 
+def _wid_dec(wid_hex: str) -> str:
+    try:
+        return str(int(str(wid_hex).strip(), 0))
+    except Exception:
+        return str(wid_hex)
+
+
+def _get_workarea(env: Dict[str, str]) -> Optional[Tuple[int, int, int, int]]:
+    try:
+        out = subprocess.check_output(
+            ["xprop", "-root", "_NET_WORKAREA"],
+            env=env,
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+        )
+        m = re.search(r"=\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+)", out)
+        if m:
+            return int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+    except Exception:
+        pass
+    return None
+
+
 def x11_set_window_bounds(wid_hex: str, x: int, y: int, w: int, h: int, above: Optional[bool] = None) -> None:
     """Unmaximize and position/resize an X11 window cleanly."""
     env = dict(os.environ)
     env.setdefault("DISPLAY", ":0.0")
+    wid = _wid_dec(wid_hex)
     try:
-        subprocess.run([XDOTOOL, "windowstate", "--remove", "MAXIMIZED_VERT", wid_hex], env=env, capture_output=True, timeout=1.2)
-        subprocess.run([XDOTOOL, "windowstate", "--remove", "MAXIMIZED_HORZ", wid_hex], env=env, capture_output=True, timeout=1.2)
+        subprocess.run([XDOTOOL, "windowstate", "--remove", "MAXIMIZED_VERT", wid], env=env, capture_output=True, timeout=1.2)
+        subprocess.run([XDOTOOL, "windowstate", "--remove", "MAXIMIZED_HORZ", wid], env=env, capture_output=True, timeout=1.2)
         if above is True:
-            subprocess.run([XDOTOOL, "windowstate", "--add", "ABOVE", wid_hex], env=env, capture_output=True, timeout=1.2)
+            subprocess.run([XDOTOOL, "windowstate", "--add", "ABOVE", wid], env=env, capture_output=True, timeout=1.2)
         elif above is False:
-            subprocess.run([XDOTOOL, "windowstate", "--remove", "ABOVE", wid_hex], env=env, capture_output=True, timeout=1.2)
-        subprocess.run([XDOTOOL, "windowmove", wid_hex, str(int(x)), str(int(y))], env=env, capture_output=True, timeout=1.2)
-        subprocess.run([XDOTOOL, "windowsize", wid_hex, str(max(160, int(w))), str(max(140, int(h)))], env=env, capture_output=True, timeout=1.2)
+            subprocess.run([XDOTOOL, "windowstate", "--remove", "ABOVE", wid], env=env, capture_output=True, timeout=1.2)
+        subprocess.run([XDOTOOL, "windowmove", wid, str(int(x)), str(int(y))], env=env, capture_output=True, timeout=1.2)
+        subprocess.run([XDOTOOL, "windowsize", wid, str(max(160, int(w))), str(max(140, int(h)))], env=env, capture_output=True, timeout=1.2)
     except Exception:
         pass
 
@@ -332,10 +374,15 @@ def x11_set_window_bounds(wid_hex: str, x: int, y: int, w: int, h: int, above: O
 def x11_maximize_window(wid_hex: str) -> None:
     env = dict(os.environ)
     env.setdefault("DISPLAY", ":0.0")
+    wid = _wid_dec(wid_hex)
     try:
-        subprocess.run([XDOTOOL, "windowstate", "--remove", "ABOVE", wid_hex], env=env, capture_output=True, timeout=1.2)
-        subprocess.run([XDOTOOL, "windowstate", "--add", "MAXIMIZED_VERT", wid_hex], env=env, capture_output=True, timeout=1.2)
-        subprocess.run([XDOTOOL, "windowstate", "--add", "MAXIMIZED_HORZ", wid_hex], env=env, capture_output=True, timeout=1.2)
+        subprocess.run([XDOTOOL, "windowstate", "--remove", "ABOVE", wid], env=env, capture_output=True, timeout=1.2)
+        wa = _get_workarea(env)
+        if wa is not None:
+            wx, wy, ww, wh = wa
+            subprocess.run([XDOTOOL, "windowmove", wid, str(wx), str(wy)], env=env, capture_output=True, timeout=1.2)
+            subprocess.run([XDOTOOL, "windowsize", wid, str(max(240, ww)), str(max(240, wh))], env=env, capture_output=True, timeout=1.2)
+        subprocess.run([XDOTOOL, "windowstate", "--add", "MAXIMIZED_HORZ", wid], env=env, capture_output=True, timeout=1.2)
     except Exception:
         pass
 
@@ -344,11 +391,11 @@ def x11_refit_maximized_window(wid_hex: str) -> None:
     """Cleanly re-maximize a window so it snaps to the new screen geometry after rotation or keyboard close."""
     env = dict(os.environ)
     env.setdefault("DISPLAY", ":0.0")
+    wid = _wid_dec(wid_hex)
     try:
-        subprocess.run([XDOTOOL, "windowstate", "--remove", "MAXIMIZED_VERT", wid_hex], env=env, capture_output=True, timeout=1.2)
-        subprocess.run([XDOTOOL, "windowstate", "--remove", "MAXIMIZED_HORZ", wid_hex], env=env, capture_output=True, timeout=1.2)
-        subprocess.run([XDOTOOL, "windowstate", "--add", "MAXIMIZED_VERT", wid_hex], env=env, capture_output=True, timeout=1.2)
-        subprocess.run([XDOTOOL, "windowstate", "--add", "MAXIMIZED_HORZ", wid_hex], env=env, capture_output=True, timeout=1.2)
+        subprocess.run([XDOTOOL, "windowstate", "--remove", "MAXIMIZED_VERT", wid], env=env, capture_output=True, timeout=1.2)
+        subprocess.run([XDOTOOL, "windowstate", "--remove", "MAXIMIZED_HORZ", wid], env=env, capture_output=True, timeout=1.2)
+        x11_maximize_window(wid_hex)
     except Exception:
         pass
 
@@ -2034,7 +2081,7 @@ class AndroidShell(QWidget):
                 self._enforced_fullscreen_state[norm_wid] = (sw, sh)
             return
 
-        # Enforce Per-App Fullscreen ONLY ONCE per (wid, sw, sh) -> ZERO FLICKERING!
+        # Enforce Per-App Fullscreen ONLY ONCE per (wid, sw, sh) AND ensure no normal app extends past the Nav Bar!
         if (
             not is_transient
             and not is_app_fullscreen
@@ -2043,8 +2090,14 @@ class AndroidShell(QWidget):
             and (not self.split_pair or norm_wid not in self.split_pair)
         ):
             if self._enforced_fullscreen_state.get(norm_wid) != (sw, sh):
+                set_dock_strut(int(self.winId()), self.nav_height, sw)
                 if "_net_wm_state_maximized_vert" not in props or "_net_wm_state_maximized_horz" not in props:
                     x11_maximize_window(norm_wid)
+                else:
+                    # If already maximized before NavBar set its strut, check if bottom edge extends past NavBar and refit!
+                    geom = get_window_geometry(norm_wid)
+                    if geom and (geom[1] + geom[3]) > (sh - self.nav_height + 4):
+                        x11_refit_maximized_window(norm_wid)
                 self._enforced_fullscreen_state[norm_wid] = (sw, sh)
 
         # Snapshot preview at most once every 1.4s so we keep CPU super light
