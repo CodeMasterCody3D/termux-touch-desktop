@@ -4,7 +4,6 @@ export DISPLAY="${DISPLAY:-:0}"
 BIN_DIR="$HOME/.local/bin"
 CFG="$HOME/.config/touch-desktop/config.json"
 
-# Termux host does not have /tmp; use $TMPDIR or Termux's tmp dir (shared with PRoot /tmp)
 if [ -d "${TMPDIR:-}" ]; then
   LOG_DIR="$TMPDIR"
 elif [ -d "/data/data/com.termux/files/usr/tmp" ]; then
@@ -18,28 +17,33 @@ if [ -f "$HOME/.Xresources" ] && command -v xrdb >/dev/null 2>&1; then
   xrdb -merge "$HOME/.Xresources" >/dev/null 2>&1 || true
 fi
 
-# 2. Detect ui_mode (default: phone) & keyboard_mode (default: linux)
+# 2. Detect ui_mode (default: phone), keyboard_mode (default: linux), scroll_shim (default: true)
 UI_MODE="phone"
 KBD_MODE="linux"
+SCROLL_SHIM="true"
 if [ -f "$CFG" ]; then
-  if grep -q '"ui_mode"[[:space:]]*:[[:space:]]*"desktop"' "$CFG" 2>/dev/null; then
-    UI_MODE="desktop"
-  fi
-  if grep -q '"keyboard_mode"[[:space:]]*:[[:space:]]*"android"' "$CFG" 2>/dev/null; then
-    KBD_MODE="android"
-  fi
+  grep -q '"ui_mode"[[:space:]]*:[[:space:]]*"desktop"' "$CFG" 2>/dev/null && UI_MODE="desktop"
+  grep -q '"keyboard_mode"[[:space:]]*:[[:space:]]*"android"' "$CFG" 2>/dev/null && KBD_MODE="android"
+  grep -q '"universal_scroll_shim"[[:space:]]*:[[:space:]]*false' "$CFG" 2>/dev/null && SCROLL_SHIM="false"
 fi
 
-# 3. Start Android Phone Shell if in phone mode and not already running
+# 3. Start Android Phone Shell in its own independent session if in phone mode
 if [ "$UI_MODE" = "phone" ]; then
   if ! pgrep -f "[a]ndroid_shell.py" >/dev/null 2>&1; then
     setsid "$BIN_DIR/touch-shell" >"$LOG_DIR/touch-shell.log" 2>&1 </dev/null &
   fi
 fi
 
-# 4. Start Linux Touch Keyboard only when keyboard_mode is "linux"
+# 4. Start Linux Touch Keyboard if keyboard_mode is "linux"
 if [ "$KBD_MODE" = "linux" ]; then
   if ! pgrep -f "[t]ouch_keyboard.py" >/dev/null 2>&1; then
     setsid "$BIN_DIR/touch-keyboard" >"$LOG_DIR/touch-kbd.log" 2>&1 </dev/null &
+  fi
+fi
+
+# 5. Start Universal 1-Finger Scroll Shim (GTK/Browser/X11 apps) if enabled
+if [ "$SCROLL_SHIM" = "true" ] && [ -x "$BIN_DIR/touch-scroll-shim" ]; then
+  if ! pgrep -f "[t]ouch_scroll_shim.py" >/dev/null 2>&1; then
+    setsid "$BIN_DIR/touch-scroll-shim" >"$LOG_DIR/touch-scroll-shim.log" 2>&1 </dev/null &
   fi
 fi

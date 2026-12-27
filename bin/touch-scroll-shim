@@ -1,0 +1,9 @@
+#!/data/data/com.termux/files/usr/bin/bash
+set -e
+export DISPLAY="${DISPLAY:-:0.0}"
+if [ -x /usr/bin/python3 ] && [ -f "$HOME/.local/share/touch-desktop/touch_scroll_shim.py" ]; then
+  exec /usr/bin/python3 "$HOME/.local/share/touch-desktop/touch_scroll_shim.py" "$@"
+fi
+if [ -x /data/data/com.termux/files/usr/bin/pdrun ]; then
+  exec /data/data/com.termux/files/usr/bin/pdrun sh -lc 'exec /usr/bin/python3 "$HOME/.local/share/touch-desktop/touch_scroll_shim.py" "$@"' _ "$@"
+fi
