@@ -37,6 +37,21 @@ OPEN_SIGNAL_FILE = Path("/tmp/touch-kbd-open")
 HIDE_SIGNAL_FILE = Path("/tmp/touch-kbd-hide")
 RELOAD_SIGNAL_FILE = Path("/tmp/touch-kbd-reload")
 KBD_CFG_PATH = Path.home() / ".config" / "touch-desktop" / "keyboard_config.json"
+SHELL_METRICS_PATH = Path("/tmp/touch-shell-metrics.json")
+
+
+def _read_live_nav_height(sw: int, sh: int) -> int:
+    """Read AndroidNavBar's exact live height so TouchKeyboard sits pixel-perfectly above it (zero overlap!)."""
+    if SHELL_METRICS_PATH.is_file():
+        try:
+            import json as _j
+            d = _j.loads(SHELL_METRICS_PATH.read_text(encoding="utf-8"))
+            nh = int(d.get("nav_height", 0))
+            if 40 <= nh <= 160:
+                return nh
+        except Exception:
+            pass
+    return max(54, min(104, int(round(min(sw, sh) * 0.09))))
 
 
 def _load_live_kbd_cfg() -> Dict:
@@ -603,7 +618,9 @@ class SwypeKeyCanvas(QWidget):
             elif len(k) == 1 and self.kbd.layer == 0 and self.kbd.shift:
                 disp = k.upper()
 
-            font = QFont("Noto Sans", 13 if len(disp) > 1 else 17, QFont.Weight.DemiBold)
+            scale_f = max(1.0, min(1.85, self.width() / 600.0))
+            base_pt = 13 if len(disp) > 1 else 17
+            font = QFont("Noto Sans", int(round(base_pt * scale_f)), QFont.Weight.DemiBold)
             p.setFont(font)
             p.setPen(fg)
             p.drawText(r, Qt.AlignmentFlag.AlignCenter, disp)
@@ -1262,21 +1279,28 @@ class TouchKeyboard(QWidget):
         if self.isVisible():
             self.show_keyboard()
 
-    def _effective_kbd_height(self, sh: int) -> int:
-        # Strictly fixed height from Keyboard Settings (portrait vs landscape)
-        if sh < 680:
-            return int(self.kbd_cfg.get("landscape_height", 240))
-        return int(self.kbd_cfg.get("portrait_height", 382))
+    def _effective_kbd_height(self, sw: int, sh: int) -> int:
+        # Resolution-proportional fixed height: scales cleanly from 600p (180% X11 scale) to 1080p (100% X11 scale)!
+        if sw > sh:
+            base_land = int(self.kbd_cfg.get("landscape_height", 240))
+            scale = max(1.0, min(1.8, sh / 600.0))
+            return min(int(sh * 0.45), int(round(base_land * scale)))
+        base_port = int(self.kbd_cfg.get("portrait_height", 382))
+        scale = max(1.0, min(1.8, sw / 600.0))
+        return min(int(sh * 0.36), int(round(base_port * scale)))
 
     def show_keyboard(self):
         sw, sh = self._screen_size()
-        kh = self._effective_kbd_height(sh)
-        y = sh - self.nav_height - kh
+        self.nav_height = _read_live_nav_height(sw, sh)
+        kh = self._effective_kbd_height(sw, sh)
+        # Re-apply DPI-scaled stylesheet so utility/spacebar/suggestion fonts match 1080p vs 600p cleanly!
+        self._apply_style(scale=max(1.0, min(1.75, sw / 600.0)))
+        y = max(60, sh - self.nav_height - kh)
         self.setFixedSize(sw, kh)
         self.move(0, y)
         self.show()
         self.raise_()
-        # Reserve bottom strut = nav + keyboard so active app RESIZES cleanly above the keyboard!
+        # Reserve bottom strut = actual nav + keyboard so active app RESIZES cleanly above the keyboard!
         set_keyboard_dock_strut(int(self.winId()), self.nav_height + kh, sw)
 
     def hide_keyboard(self):
@@ -1334,129 +1358,138 @@ class TouchKeyboard(QWidget):
             else:
                 self.show_keyboard()
 
-    def _apply_style(self):
-        self.setStyleSheet("""
-        QWidget {
+    def _apply_style(self, scale: float = 1.0):
+        s = max(1.0, min(1.75, float(scale)))
+        f_key = int(round(17 * s))
+        f_spec = int(round(13 * s))
+        f_arr = int(round(15 * s))
+        f_ent = int(round(19 * s))
+        f_hkey = int(round(14 * s))
+        f_hspec = int(round(11 * s))
+        f_emo = int(round(20 * s))
+        rad = int(round(10 * s))
+        self.setStyleSheet(f"""
+        QWidget {{
             background-color: #10141F;
             color: #F2F5FA;
             font-family: "Noto Sans", "DejaVu Sans", sans-serif;
             border-top: 1px solid #26314A;
-        }
-        QPushButton#Key {
+        }}
+        QPushButton#Key {{
             background-color: #21293B;
             border: 1px solid #2E3954;
-            border-radius: 10px;
-            font-size: 17px;
+            border-radius: {rad}px;
+            font-size: {f_key}px;
             font-weight: 600;
             color: #F4F7FC;
-        }
-        QPushButton#Key:pressed, QPushButton#SpaceKey:pressed, QPushButton#ArrowKey:pressed {
+        }}
+        QPushButton#Key:pressed, QPushButton#SpaceKey:pressed, QPushButton#ArrowKey:pressed {{
             background-color: #4C9AFF;
             color: #0B1018;
-        }
-        QPushButton#SpaceKey {
+        }}
+        QPushButton#SpaceKey {{
             background-color: #21293B;
             border: 1px solid #2E3954;
-            border-radius: 10px;
-            font-size: 13px;
+            border-radius: {rad}px;
+            font-size: {f_spec}px;
             color: #9AA8C2;
-        }
-        QPushButton#SpecKey, QPushButton#UtilKey {
+        }}
+        QPushButton#SpecKey, QPushButton#UtilKey {{
             background-color: #181F2E;
             border: 1px solid #28334B;
-            border-radius: 10px;
-            font-size: 13px;
+            border-radius: {rad}px;
+            font-size: {f_spec}px;
             font-weight: 700;
             color: #CBD5E8;
-        }
-        QPushButton#SpecKey:checked, QPushButton#UtilKey:checked {
+        }}
+        QPushButton#SpecKey:checked, QPushButton#UtilKey:checked {{
             background-color: #4C9AFF;
             color: #0B1018;
-        }
-        QPushButton#ArrowKey {
+        }}
+        QPushButton#ArrowKey {{
             background-color: #1B2538;
             border: 1px solid #324468;
-            border-radius: 10px;
-            font-size: 15px;
+            border-radius: {rad}px;
+            font-size: {f_arr}px;
             font-weight: 700;
             color: #82B9FF;
-        }
-        QPushButton#EnterKey {
+        }}
+        QPushButton#EnterKey {{
             background-color: #4C9AFF;
             border: none;
-            border-radius: 10px;
-            font-size: 19px;
+            border-radius: {rad}px;
+            font-size: {f_ent}px;
             font-weight: 700;
             color: #0B1018;
-        }
-        QPushButton#MicKey {
+        }}
+        QPushButton#MicKey {{
             background-color: #1D2A3F;
             border: 1px solid #395580;
-            border-radius: 10px;
-            font-size: 12px;
+            border-radius: {rad}px;
+            font-size: {f_spec}px;
             font-weight: 700;
             color: #9BC5FF;
-        }
-        QPushButton#MicKey:checked {
+        }}
+        QPushButton#MicKey:checked {{
             background-color: #C93445;
             border-color: #FF6B7B;
-        }
-        QPushButton#HideKey {
+        }}
+        QPushButton#HideKey {{
             background-color: #272230;
             border: 1px solid #4A3954;
-            border-radius: 10px;
-            font-size: 18px;
+            border-radius: {rad}px;
+            font-size: {f_ent}px;
             font-weight: 700;
             color: #E8D5FF;
-        }
-        QPushButton#HackerKey {
+        }}
+        QPushButton#HackerKey {{
             background-color: #21293B;
             border: 1px solid #2E3954;
             border-radius: 7px;
-            font-size: 14px;
+            font-size: {f_hkey}px;
             font-weight: 600;
             color: #F4F7FC;
             padding: 0px;
-        }
-        QPushButton#HackerKey:pressed {
+        }}
+        QPushButton#HackerKey:pressed {{
             background-color: #4C9AFF;
             color: #0B1018;
-        }
-        QPushButton#HackerSpec {
+        }}
+        QPushButton#HackerSpec {{
             background-color: #171E2C;
             border: 1px solid #28334B;
             border-radius: 7px;
-            font-size: 11px;
+            font-size: {f_hspec}px;
             font-weight: 700;
             color: #B8C6DF;
             padding: 0px;
-        }
-        QPushButton#HackerSpec:checked {
+        }}
+        QPushButton#HackerSpec:checked {{
             background-color: #4C9AFF;
             color: #0B1018;
-        }
-        QPushButton#EmojiKey {
+        }}
+        QPushButton#EmojiKey {{
             background-color: #1A2130;
             border: 1px solid #263047;
-            border-radius: 10px;
-            font-size: 20px;
-        }
-        QPushButton#SuggPrimary {
+            border-radius: {rad}px;
+            font-size: {f_emo}px;
+        }}
+        QPushButton#SuggPrimary {{
             background-color: #1E324F;
             border: 1px solid #4C9AFF;
             border-radius: 9px;
-            font-size: 13px;
+            font-size: {f_spec}px;
             font-weight: 700;
             color: #FFFFFF;
-        }
-        QPushButton#SuggBtn {
+        }}
+        QPushButton#SuggBtn {{
             background-color: #181F2E;
             border: 1px solid #2A354E;
             border-radius: 9px;
-            font-size: 13px;
+            font-size: {f_spec}px;
             color: #CBD5E8;
-        }
-        QScrollArea { background: transparent; border: none; }
+        }}
+        QScrollArea {{ background: transparent; border: none; }}
         """)
 
 

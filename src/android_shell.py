@@ -176,6 +176,30 @@ def load_desktop_apps() -> List[Dict[str, str]]:
     return apps
 
 
+HEAVY_DESKTOP_APPS = ("orca-slicer", "prusa-slicer", "gimp", "inkscape", "blender", "code", "soffice")
+APP_SCALES_PATH = Path.home() / ".config" / "touch-desktop" / "app_scales.json"
+SHELL_METRICS_PATH = Path("/tmp/touch-shell-metrics.json")
+
+
+def compute_dynamic_app_scale(exe_name: str, screen_w: int) -> Optional[float]:
+    """Compute per-app DPI scale factor so wide CAD/slicer apps fit & maximize cleanly on any phone width."""
+    base = os.path.basename(exe_name or "").lower()
+    # Check user overrides in ~/.config/touch-desktop/app_scales.json first
+    if APP_SCALES_PATH.is_file():
+        try:
+            import json as _j
+            ov = _j.loads(APP_SCALES_PATH.read_text(encoding="utf-8"))
+            if isinstance(ov, dict) and base in ov:
+                return float(ov[base])
+        except Exception:
+            pass
+    if any(k in base for k in HEAVY_DESKTOP_APPS):
+        # Shrink GTK/Qt logical scale only enough for ~1280px desktop UIs to fit comfortably on screen_w
+        if screen_w < 1260:
+            return round(max(0.55, min(0.92, screen_w / 1320.0)), 2)
+    return None
+
+
 def launch_command(cmd_str: str, in_terminal: bool = False) -> None:
     env = engine.get_xfce_dbus_env()
     try:
@@ -229,6 +253,20 @@ def launch_command(cmd_str: str, in_terminal: bool = False) -> None:
                 parts[0] = f"/usr/bin/{exe}"
             elif (TERMUX_BIN / exe).exists():
                 parts[0] = str(TERMUX_BIN / exe)
+
+    # Apply dynamic per-app DPI scaling so heavy CAD/slicer apps (OrcaSlicer, PrusaSlicer, GIMP) maximize edge-to-edge!
+    try:
+        scr = QApplication.primaryScreen()
+        sw = scr.geometry().width() if scr else 1080
+    except Exception:
+        sw = 1080
+    dyn_scale = compute_dynamic_app_scale(parts[0], sw)
+    if dyn_scale is not None:
+        env["GDK_SCALE"] = "1"
+        env["GDK_DPI_SCALE"] = str(dyn_scale)
+        env["QT_SCALE_FACTOR"] = str(dyn_scale)
+        env["QT_FONT_DPI"] = str(max(64, int(round(96 * dyn_scale))))
+
     try:
         subprocess.Popen(parts, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     except Exception:
@@ -2181,8 +2219,24 @@ class AndroidShell(QWidget):
         self.raise_()
         set_dock_strut(int(self.winId()), self.nav_height, sw)
 
+    def _compute_nav_height(self, sw: int, sh: int) -> int:
+        # Resolution-proportional NavBar height: ~58px at 600p, ~96px at 1080p
+        short_side = min(sw, sh)
+        return max(54, min(104, int(round(short_side * 0.09))))
+
+    def _publish_metrics(self, sw: int, sh: int):
+        try:
+            import json as _j
+            SHELL_METRICS_PATH.write_text(
+                _j.dumps({"sw": sw, "sh": sh, "nav_height": self.nav_height, "topbar_height": self.topbar_height}),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
     def _reposition(self):
         sw, sh = self._screen_rect()
+        self.nav_height = self._compute_nav_height(sw, sh)
         target_y = sh - self.nav_height
         size_changed = (sw, sh) != self._last_screen_size
 
@@ -2199,14 +2253,17 @@ class AndroidShell(QWidget):
         if self.immersive_fullscreen and not self._immersive_revealed:
             if size_changed:
                 self._last_screen_size = (sw, sh)
+                self._publish_metrics(sw, sh)
                 self.edge_sensor.setGeometry(0, sh - 16, sw, 16)
                 self.edge_sensor.raise_()
             return
 
-        drifted = (self.y() != target_y) or (self.x() != 0) or (self.width() != sw)
+        drifted = (self.y() != target_y) or (self.x() != 0) or (self.width() != sw) or (self.height() != self.nav_height)
         if size_changed or drifted or kbd_just_closed:
             self._last_screen_size = (sw, sh)
-            self.setGeometry(0, target_y, sw, self.nav_height)
+            self._publish_metrics(sw, sh)
+            self.setFixedSize(sw, self.nav_height)
+            self.move(0, target_y)
             self.show()
             self.raise_()
             if size_changed or kbd_just_closed:
