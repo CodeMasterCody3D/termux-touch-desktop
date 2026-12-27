@@ -72,7 +72,7 @@ PINNED_KEYWORDS = [
     ("Firefox", "Firefox", "firefox", "firefox"),
     ("Files", "Files", "thunar", "system-file-manager"),
     ("Terminal", "Terminal", "xfce4-terminal", "utilities-terminal"),
-    ("Settings", "Touch Settings", str(Path.home() / ".local/bin/touch-settings"), "preferences-system"),
+    ("Settings", "Touch Settings", "/home/cody/.local/bin/touch-settings", "preferences-system"),
 ]
 
 
@@ -371,18 +371,66 @@ def x11_set_window_bounds(wid_hex: str, x: int, y: int, w: int, h: int, above: O
         pass
 
 
+def x11_send_wm_state_maximize(wid_hex: str, add: bool = True) -> bool:
+    """Atomically set or clear BOTH _NET_WM_STATE_MAXIMIZED_VERT and _NET_WM_STATE_MAXIMIZED_HORZ via EWMH."""
+    import ctypes
+    try:
+        wid_int = int(wid_hex, 16) if str(wid_hex).startswith("0x") else int(wid_hex)
+    except Exception:
+        return False
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x11.XInternAtom.restype = ctypes.c_ulong
+        x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        x11.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+        x11.XFlush.argtypes = [ctypes.c_void_p]
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+        class _XCM(ctypes.Structure):
+            _fields_ = [
+                ("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("window", ctypes.c_ulong), ("message_type", ctypes.c_ulong),
+                ("format", ctypes.c_int), ("data", ctypes.c_long * 5),
+            ]
+
+        disp_name = os.environ.get("DISPLAY", ":0.0").encode()
+        dpy = x11.XOpenDisplay(disp_name)
+        if not dpy:
+            return False
+        root = x11.XDefaultRootWindow(dpy)
+        a_st = x11.XInternAtom(dpy, b"_NET_WM_STATE", 0)
+        a_v = x11.XInternAtom(dpy, b"_NET_WM_STATE_MAXIMIZED_VERT", 0)
+        a_h = x11.XInternAtom(dpy, b"_NET_WM_STATE_MAXIMIZED_HORZ", 0)
+        ev = _XCM()
+        ev.type = 33  # ClientMessage
+        ev.window = wid_int
+        ev.message_type = a_st
+        ev.format = 32
+        ev.data[0] = 1 if add else 0  # _NET_WM_STATE_ADD / _NET_WM_STATE_REMOVE
+        ev.data[1] = a_v
+        ev.data[2] = a_h
+        ev.data[3] = 2  # source indication: pager/shell
+        x11.XSendEvent(dpy, root, 0, (1 << 20) | (1 << 19), ctypes.byref(ev))
+        x11.XFlush(dpy)
+        x11.XCloseDisplay(dpy)
+        return True
+    except Exception:
+        return False
+
+
 def x11_maximize_window(wid_hex: str) -> None:
     env = dict(os.environ)
     env.setdefault("DISPLAY", ":0.0")
     wid = _wid_dec(wid_hex)
     try:
         subprocess.run([XDOTOOL, "windowstate", "--remove", "ABOVE", wid], env=env, capture_output=True, timeout=1.2)
-        wa = _get_workarea(env)
-        if wa is not None:
-            wx, wy, ww, wh = wa
-            subprocess.run([XDOTOOL, "windowmove", wid, str(wx), str(wy)], env=env, capture_output=True, timeout=1.2)
-            subprocess.run([XDOTOOL, "windowsize", wid, str(max(240, ww)), str(max(240, wh))], env=env, capture_output=True, timeout=1.2)
-        subprocess.run([XDOTOOL, "windowstate", "--add", "MAXIMIZED_HORZ", wid], env=env, capture_output=True, timeout=1.2)
+        if not x11_send_wm_state_maximize(wid_hex, add=True):
+            subprocess.run([XDOTOOL, "windowstate", "--add", "MAXIMIZED_VERT", wid], env=env, capture_output=True, timeout=1.2)
+            subprocess.run([XDOTOOL, "windowstate", "--add", "MAXIMIZED_HORZ", wid], env=env, capture_output=True, timeout=1.2)
     except Exception:
         pass
 
@@ -391,13 +439,27 @@ def x11_refit_maximized_window(wid_hex: str) -> None:
     """Cleanly re-maximize a window so it snaps to the new screen geometry after rotation or keyboard close."""
     env = dict(os.environ)
     env.setdefault("DISPLAY", ":0.0")
-    wid = _wid_dec(wid_hex)
     try:
-        subprocess.run([XDOTOOL, "windowstate", "--remove", "MAXIMIZED_VERT", wid], env=env, capture_output=True, timeout=1.2)
-        subprocess.run([XDOTOOL, "windowstate", "--remove", "MAXIMIZED_HORZ", wid], env=env, capture_output=True, timeout=1.2)
-        x11_maximize_window(wid_hex)
+        st = subprocess.check_output(["xprop", "-id", wid_hex, "_NET_WM_STATE"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=0.8)
+        already_max = ("_NET_WM_STATE_MAXIMIZED_VERT" in st) and ("_NET_WM_STATE_MAXIMIZED_HORZ" in st)
+        if already_max:
+            wa = _get_workarea(env)
+            dec = _wid_dec(wid_hex)
+            geom = subprocess.check_output([XDOTOOL, "getwindowgeometry", "--shell", dec], env=env, text=True, stderr=subprocess.DEVNULL, timeout=0.8)
+            gw = gh = 0
+            for line in geom.splitlines():
+                if line.startswith("WIDTH="):
+                    gw = int(line.split("=", 1)[1])
+                elif line.startswith("HEIGHT="):
+                    gh = int(line.split("=", 1)[1])
+            if wa is not None and abs(gw - wa[2]) <= 16 and abs(gh - wa[3]) <= 48:
+                # Already maximized and filling workarea — leave XFWM4 state untouched!
+                return
+            x11_send_wm_state_maximize(wid_hex, add=False)
+            time.sleep(0.12)
+        x11_send_wm_state_maximize(wid_hex, add=True)
     except Exception:
-        pass
+        x11_maximize_window(wid_hex)
 
 
 class EdgeSwipeRevealStrip(QWidget):
@@ -1669,7 +1731,7 @@ class RecentsOverlay(QWidget):
 
     def _open_settings(self):
         self.hide()
-        launch_command(str(Path.home() / ".local/bin/touch-settings"))
+        launch_command("/home/cody/.local/bin/touch-settings")
 
     def _grab_preview(self, wid_hex: str, app_class: str = "") -> Optional[QPixmap]:
         # 1. Live in-memory snapshot taken while that app was active/unobstructed
@@ -1748,12 +1810,15 @@ class RecentsOverlay(QWidget):
                 return
             self._cancel_split_pick()
         self.hide()
+        need_max = False
         if not self.shell.is_freeform_spaces() and wid not in self.shell.floating_bubbles:
             if self.shell.split_pair and wid not in self.shell.split_pair:
                 self.shell.exit_split_screen()
             if not self.shell.split_pair:
-                x11_maximize_window(wid)
+                need_max = True
         x11_activate_window(wid)
+        if need_max:
+            QTimer.singleShot(80, lambda w=wid: x11_maximize_window(w))
 
     def _close_win(self, wid: str):
         env = dict(os.environ)
@@ -2422,7 +2487,7 @@ class AndroidShell(QWidget):
         self.home_overlay.hide()
         self.recents_overlay.hide()
         subprocess.Popen(
-            [str(Path.home() / ".local/bin/touch-mode"), "desktop"],
+            ["/home/cody/.local/bin/touch-mode", "desktop"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
