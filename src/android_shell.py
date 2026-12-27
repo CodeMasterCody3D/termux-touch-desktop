@@ -184,13 +184,51 @@ def launch_command(cmd_str: str, in_terminal: bool = False) -> None:
         parts = [cmd_str]
     if not parts:
         return
+
+    # If running inside Debian PRoot, strip `pdrun` wrapper (pdrun refuses to run under PRoot!)
+    # and attach the Freedreno/OpenGL 4.6 GPU environment so OrcaSlicer/PrusaSlicer launch cleanly!
+    exe_base = os.path.basename(parts[0])
+    if exe_base == "pdrun" and os.path.exists("/usr/bin/python3"):
+        parts = parts[1:]
+        while parts and parts[0] in ("--root", "--nogpu"):
+            parts = parts[1:]
+        if not parts:
+            return
+        env.update({
+            "VK_DRIVER_FILES": "/opt/mesa-freedreno/share/vulkan/icd.d/freedreno_icd.aarch64.json",
+            "VK_ICD_FILENAMES": "/opt/mesa-freedreno/share/vulkan/icd.d/freedreno_icd.aarch64.json",
+            "LD_LIBRARY_PATH": "/opt/mesa-freedreno/lib/aarch64-linux-gnu",
+            "LIBGL_DRIVERS_PATH": "/opt/mesa-freedreno/lib/aarch64-linux-gnu/dri",
+            "MESA_LOADER_DRIVER_OVERRIDE": "kgsl",
+            "vblank_mode": "3",
+            "MESA_VK_WSI_PRESENT_MODE": "mailbox",
+            "MESA_NO_ERROR": "1",
+            "MESA_GL_VERSION_OVERRIDE": "4.6",
+            "MESA_GLES_VERSION_OVERRIDE": "3.2",
+            "TU_DEBUG": "noconform",
+            "ZINK_DESCRIPTORS": "lazy",
+            "WEBKIT_DISABLE_DMABUF_RENDERER": "1",
+        })
+        # If command starts with `env KEY=VAL ... cmd`, parse inline env vars cleanly
+        if parts and parts[0] == "env":
+            parts = parts[1:]
+            while parts and "=" in parts[0] and not parts[0].startswith("/"):
+                k, v = parts[0].split("=", 1)
+                env[k] = v
+                parts = parts[1:]
+            if not parts:
+                return
+
     if in_terminal:
         tbin = str(TERMUX_BIN / "xfce4-terminal") if (TERMUX_BIN / "xfce4-terminal").exists() else "xfce4-terminal"
         parts = [tbin, "-e", cmd_str]
     else:
         exe = parts[0]
-        if not os.path.isabs(exe) and (TERMUX_BIN / exe).exists():
-            parts[0] = str(TERMUX_BIN / exe)
+        if not os.path.isabs(exe):
+            if os.path.exists(f"/usr/bin/{exe}"):
+                parts[0] = f"/usr/bin/{exe}"
+            elif (TERMUX_BIN / exe).exists():
+                parts[0] = str(TERMUX_BIN / exe)
     try:
         subprocess.Popen(parts, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     except Exception:
@@ -757,6 +795,14 @@ def set_dock_strut(win_id: int, bottom_h: int, screen_w: int) -> None:
 
 
 class HomeOverlay(QWidget):
+    """
+    One UI / Android-Style Home Screen + Swipe-Up Anywhere App Drawer:
+      - Page 0 (Home Screen): Wallpaper-tinted One UI layout with Clock/Date widget,
+        featured 4-col squircle app shortcuts, pill search bar, swipe-up cue, and 5-icon pinned dock.
+      - Swipe UP from ANYWHERE on the Home Screen -> opens Page 1 (Full All-Apps Drawer with Linux/Android toggle).
+      - Pressing Home (○) ALWAYS returns cleanly to Page 0 (Home Screen) instead of alternating!
+    """
+
     def __init__(self, shell):
         super().__init__()
         self.shell = shell
@@ -768,49 +814,76 @@ class HomeOverlay(QWidget):
         )
         self.all_apps = load_desktop_apps()
         self.show_android_apps = False
+        self._swipe_start_y: Optional[float] = None
+        self._in_drawer: bool = False
 
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(14, 14, 14, 12)
-        lay.setSpacing(12)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
-        # Top row: Search + Linux/Android Toggle + Desktop Mode
-        top = QHBoxLayout()
-        top.setSpacing(8)
-        self.search = QLineEdit()
-        self.search.setPlaceholderText("Search apps…")
-        self.search.setMinimumHeight(44)
-        self.search.textChanged.connect(self._populate_grid)
-        self.search.mousePressEvent = self._on_search_tap
-        top.addWidget(self.search, 1)
+        from PyQt6.QtWidgets import QStackedWidget
+        self.pages = QStackedWidget()
+        root.addWidget(self.pages, 1)
 
-        self.btn_android_tab = QPushButton("Android")
-        self.btn_android_tab.setObjectName("ModePill")
-        self.btn_android_tab.setCheckable(True)
-        self.btn_android_tab.setMinimumHeight(44)
-        self.btn_android_tab.clicked.connect(self._toggle_android_tab)
-        top.addWidget(self.btn_android_tab)
+        self.pages.addWidget(self._build_home_page())
+        self.pages.addWidget(self._build_drawer_page())
+        self.pages.setCurrentIndex(0)
+
+        self._clock_timer = QTimer(self)
+        self._clock_timer.timeout.connect(self._update_home_clock)
+        self._clock_timer.start(15000)
+        self._update_home_clock()
+
+    def _build_home_page(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("OneUIHome")
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(16, 22, 16, 14)
+        lay.setSpacing(14)
+
+        # Top One UI Clock / Date Widget + Desktop Mode pill
+        hdr = QHBoxLayout()
+        clk_col = QVBoxLayout()
+        clk_col.setSpacing(2)
+        self.home_clock_lbl = QLabel("12:00")
+        self.home_clock_lbl.setObjectName("HomeClock")
+        self.home_date_lbl = QLabel("Touch Desktop")
+        self.home_date_lbl.setObjectName("HomeDate")
+        clk_col.addWidget(self.home_clock_lbl)
+        clk_col.addWidget(self.home_date_lbl)
+        hdr.addLayout(clk_col)
+        hdr.addStretch()
 
         btn_desk = QPushButton("🖥 Desktop")
         btn_desk.setObjectName("ModePill")
-        btn_desk.setMinimumHeight(44)
+        btn_desk.setMinimumHeight(40)
         btn_desk.clicked.connect(self.shell.switch_to_desktop_mode)
-        top.addWidget(btn_desk)
-        lay.addLayout(top)
+        hdr.addWidget(btn_desk, 0, Qt.AlignmentFlag.AlignTop)
+        lay.addLayout(hdr)
 
-        # Scrollable 4-column Android App Grid
-        self.scroll = QScrollArea()
-        self.scroll.setWidgetResizable(True)
-        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        QScroller.grabGesture(self.scroll.viewport(), QScroller.ScrollerGestureType.LeftMouseButtonGesture)
-        self.grid_host = QWidget()
-        self.grid = QGridLayout(self.grid_host)
-        self.grid.setSpacing(10)
-        self.grid.setContentsMargins(2, 2, 2, 12)
-        self.scroll.setWidget(self.grid_host)
-        lay.addWidget(self.scroll, 1)
+        # Home Screen Featured Squircle App Grid (4 columns x 2 rows)
+        self.home_grid_host = QWidget()
+        self.home_grid = QGridLayout(self.home_grid_host)
+        self.home_grid.setSpacing(12)
+        self.home_grid.setContentsMargins(0, 6, 0, 6)
+        lay.addWidget(self.home_grid_host)
 
-        # Pinned Favorites Dock
+        # Middle One UI Pill Search Bar (tapping opens App Drawer search!)
+        search_pill = QPushButton("🔍   Search Linux & Android apps…")
+        search_pill.setObjectName("HomeSearchPill")
+        search_pill.setMinimumHeight(48)
+        search_pill.clicked.connect(lambda: self.open_drawer(focus_search=True))
+        lay.addWidget(search_pill)
+
+        lay.addStretch(1)
+
+        # Subtle swipe-up cue
+        cue = QLabel("⌃   Swipe up anywhere for App Drawer")
+        cue.setObjectName("CardHint")
+        cue.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(cue)
+
+        # Bottom 5-Icon Pinned One UI Dock
         fav_bar = QFrame()
         fav_bar.setObjectName("FavDock")
         fav_lay = QHBoxLayout(fav_bar)
@@ -825,14 +898,135 @@ class HomeOverlay(QWidget):
             tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
             tb.setText(short_label)
             tb.setIcon(resolve_icon(ic_name, short_label))
-            tb.setIconSize(QSize(38, 38))
+            tb.setIconSize(QSize(40, 40))
             tb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            tb.setMinimumHeight(68)
+            tb.setMinimumHeight(70)
             tb.clicked.connect(lambda checked, c=cmd: self._open_app(c, False))
             fav_lay.addWidget(tb)
         lay.addWidget(fav_bar)
+        return page
 
+    def _build_drawer_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(14, 14, 14, 12)
+        lay.setSpacing(10)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        btn_back_home = QPushButton("⌄")
+        btn_back_home.setObjectName("ModePill")
+        btn_back_home.setFixedSize(44, 44)
+        btn_back_home.setToolTip("Back to Home Screen")
+        btn_back_home.clicked.connect(self.show_home_page)
+        top.addWidget(btn_back_home)
+
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Search apps…")
+        self.search.setMinimumHeight(44)
+        self.search.textChanged.connect(self._populate_grid)
+        self.search.mousePressEvent = self._on_search_tap
+        top.addWidget(self.search, 1)
+
+        self.btn_android_tab = QPushButton("Android")
+        self.btn_android_tab.setObjectName("ModePill")
+        self.btn_android_tab.setCheckable(True)
+        self.btn_android_tab.setMinimumHeight(44)
+        self.btn_android_tab.clicked.connect(self._toggle_android_tab)
+        top.addWidget(self.btn_android_tab)
+        lay.addLayout(top)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        QScroller.grabGesture(self.scroll.viewport(), QScroller.ScrollerGestureType.LeftMouseButtonGesture)
+        self.grid_host = QWidget()
+        self.grid = QGridLayout(self.grid_host)
+        self.grid.setSpacing(10)
+        self.grid.setContentsMargins(2, 2, 2, 12)
+        self.scroll.setWidget(self.grid_host)
+        lay.addWidget(self.scroll, 1)
+        return page
+
+    def _update_home_clock(self):
+        import datetime as _dt
+        now = _dt.datetime.now()
+        self.home_clock_lbl.setText(now.strftime("%I:%M").lstrip("0") or "12:00")
+        self.home_date_lbl.setText(now.strftime("%A, %b %d"))
+
+    def _populate_home_featured(self):
+        while self.home_grid.count():
+            item = self.home_grid.takeAt(0)
+            w = item.widget()
+            if w:
+                w.deleteLater()
+        featured_keys = [
+            "OrcaSlicer", "Touch Settings", "Keyboard Settings", "Firefox",
+            "Chromium", "Thunar", "Terminal", "VS Code",
+        ]
+        chosen = []
+        used = set()
+        for fk in featured_keys:
+            m = next((a for a in self.all_apps if fk.lower() in a["name"].lower() and a["name"] not in used), None)
+            if m:
+                chosen.append(m)
+                used.add(m["name"])
+        for a in self.all_apps:
+            if len(chosen) >= 8:
+                break
+            if a["name"] not in used:
+                chosen.append(a)
+                used.add(a["name"])
+        for idx, app in enumerate(chosen[:8]):
+            tb = QToolButton()
+            tb.setObjectName("AppTile")
+            tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            label = app["name"][:12] + "…" if len(app["name"]) > 13 else app["name"]
+            tb.setText(label)
+            tb.setIcon(resolve_icon(app["icon"], app["name"]))
+            tb.setIconSize(QSize(46, 46))
+            tb.setMinimumHeight(86)
+            tb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            tb.clicked.connect(lambda checked, c=app["exec"], t=app["terminal"]: self._open_app(c, t))
+            self.home_grid.addWidget(tb, idx // 4, idx % 4)
+
+    def show_home_page(self):
+        self._in_drawer = False
+        self.pages.setCurrentIndex(0)
+
+    def open_drawer(self, focus_search: bool = False):
+        self._in_drawer = True
+        self.search.clear()
         self._populate_grid()
+        self.pages.setCurrentIndex(1)
+        if focus_search:
+            self.search.setFocus()
+            try:
+                Path("/tmp/touch-kbd-open").write_text("1", encoding="utf-8")
+            except OSError:
+                pass
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self._swipe_start_y = ev.globalPosition().y()
+        super().mousePressEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        if self._swipe_start_y is not None:
+            dy = ev.globalPosition().y() - self._swipe_start_y
+            self._swipe_start_y = None
+            # Swipe UP anywhere on Home Screen -> open App Drawer!
+            if not self._in_drawer and dy < -45.0:
+                self.open_drawer(focus_search=False)
+                ev.accept()
+                return
+            # Swipe DOWN at top of App Drawer -> return to Home Screen!
+            if self._in_drawer and dy > 80.0 and self.scroll.verticalScrollBar().value() <= 4:
+                self.show_home_page()
+                ev.accept()
+                return
+        super().mouseReleaseEvent(ev)
 
     def _on_search_tap(self, ev):
         QLineEdit.mousePressEvent(self.search, ev)
@@ -898,8 +1092,9 @@ class HomeOverlay(QWidget):
 
     def refresh_and_show(self, x: int, y: int, w: int, h: int):
         self.all_apps = load_desktop_apps()
-        self.search.clear()
-        self._populate_grid()
+        self._update_home_clock()
+        self._populate_home_featured()
+        self.show_home_page()
         self.setGeometry(x, y, w, h)
         self.show()
         self.raise_()
@@ -1738,7 +1933,6 @@ class AndroidShell(QWidget):
             skip_types = (
                 "_net_wm_window_type_dock",
                 "_net_wm_window_type_desktop",
-                "_net_wm_window_type_dialog",
                 "_net_wm_window_type_utility",
                 "_net_wm_window_type_menu",
                 "_net_wm_window_type_popup_menu",
@@ -1763,9 +1957,29 @@ class AndroidShell(QWidget):
         elif self.immersive_fullscreen:
             self._exit_immersive_mode()
 
-        # Enforce Per-App Fullscreen ONLY ONCE per (wid, sw, sh) -> ZERO FLICKERING!
+        # Clamp ANY popup/dialog window (like Harness Settings) cleanly inside screen bounds (zero off-screen UI!)
         norm_wid = hex(int(wid, 16))
         sw, sh = self._screen_rect()
+        usable_h = max(240, sh - self.topbar_height - self.nav_height)
+        is_popup_dialog = is_transient or ("_net_wm_window_type_dialog" in props)
+
+        if is_popup_dialog and not is_app_fullscreen:
+            if self._enforced_fullscreen_state.get(norm_wid) != (sw, sh):
+                geom = get_window_geometry(norm_wid)
+                if geom:
+                    gx, gy, gw, gh = geom
+                    max_w = max(280, sw - 8)
+                    max_h = max(240, usable_h - 12)
+                    nw = min(gw, max_w)
+                    nh = min(gh, max_h)
+                    nx = max(4, min(sw - nw - 4, gx))
+                    ny = max(self.topbar_height + 4, min(sh - self.nav_height - nh - 4, gy))
+                    if (nx, ny, nw, nh) != (gx, gy, gw, gh):
+                        x11_set_window_bounds(norm_wid, nx, ny, nw, nh, above=None)
+                self._enforced_fullscreen_state[norm_wid] = (sw, sh)
+            return
+
+        # Enforce Per-App Fullscreen ONLY ONCE per (wid, sw, sh) -> ZERO FLICKERING!
         if (
             not is_transient
             and not is_app_fullscreen
@@ -2032,11 +2246,12 @@ class AndroidShell(QWidget):
         self.recents_overlay.refresh_and_show(0, self.topbar_height, sw, sh - self.topbar_height - self.nav_height)
 
     def toggle_home(self):
-        if self.home_overlay.isVisible():
-            self.home_overlay.hide()
-            return
+        # Home button ALWAYS goes to Home Screen (never toggles/alternates into app drawer!)
         self.recents_overlay.hide()
         sw, sh = self._screen_rect()
+        if self.home_overlay.isVisible() and self.home_overlay._in_drawer:
+            self.home_overlay.show_home_page()
+            return
         self.home_overlay.refresh_and_show(0, self.topbar_height, sw, sh - self.topbar_height - self.nav_height)
 
     def do_back(self):
@@ -2044,7 +2259,8 @@ class AndroidShell(QWidget):
             self.recents_overlay.hide()
             return
         if self.home_overlay.isVisible():
-            self.home_overlay.hide()
+            if self.home_overlay._in_drawer:
+                self.home_overlay.show_home_page()
             return
 
         env = dict(os.environ)
@@ -2103,6 +2319,27 @@ class AndroidShell(QWidget):
             padding: 8px 16px;
             font-size: 14px;
             color: #FFFFFF;
+        }}
+        QLabel#HomeClock {{
+            font-size: 42px;
+            font-weight: 700;
+            color: #FFFFFF;
+            background: transparent;
+        }}
+        QLabel#HomeDate {{
+            font-size: 14px;
+            font-weight: 600;
+            color: #B4C0D6;
+            background: transparent;
+        }}
+        QPushButton#HomeSearchPill {{
+            background-color: rgba(30, 38, 54, 235);
+            border: 1px solid #313E59;
+            border-radius: 24px;
+            color: #B8C4DA;
+            font-size: 14px;
+            text-align: left;
+            padding: 0px 18px;
         }}
         QFrame#FavDock {{
             background-color: #151A26;
