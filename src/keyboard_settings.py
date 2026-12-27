@@ -36,8 +36,8 @@ OPEN_SIGNAL = Path("/tmp/touch-kbd-open")
 
 DEFAULT_KBD_CFG: Dict[str, Any] = {
     "default_layout": "swype",       # "swype" or "hacker"
-    "portrait_height": 382,          # 260..460 px
-    "landscape_height": 240,         # 180..320 px
+    "portrait_height": 454,          # 260..540 px (base at 600p -> ~817px at 1080p matching Android Gboard!)
+    "landscape_height": 270,         # 180..360 px
     "swype_enabled": True,
     "swype_threshold_px": 32,        # 20..56 px
     "auto_capitalize": True,
@@ -254,8 +254,8 @@ class KeyboardSettingsWindow(QMainWindow):
         lay.addWidget(c1)
 
         c2, l2 = make_card("Fixed Keyboard Height", "Locks exact keyboard height so it never randomly resizes.")
-        self.sl_port_h = SliderRow("Portrait Height", 260, 460, self.cfg["portrait_height"], " px", step=10, on_change=lambda v: self.cfg.__setitem__("portrait_height", v))
-        self.sl_land_h = SliderRow("Landscape Height", 180, 320, self.cfg["landscape_height"], " px", step=10, on_change=lambda v: self.cfg.__setitem__("landscape_height", v))
+        self.sl_port_h = SliderRow("Portrait Height (600p base)", 260, 540, self.cfg["portrait_height"], " px", step=10, on_change=lambda v: self.cfg.__setitem__("portrait_height", v))
+        self.sl_land_h = SliderRow("Landscape Height (600p base)", 180, 360, self.cfg["landscape_height"], " px", step=10, on_change=lambda v: self.cfg.__setitem__("landscape_height", v))
         l2.addWidget(self.sl_port_h)
         l2.addWidget(self.sl_land_h)
         lay.addWidget(c2)

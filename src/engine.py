@@ -101,6 +101,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "ime_auto_hook": False,  # Auto-open Android keyboard via ADB/Shizuku when tapping text fields
     "topbar_size": 36,
     "dock_size": 56,
+    "nav_bar_height": 124,   # Exact Android-matched bottom Nav Bar height (px at 1080p; auto-scales at 600p)
     "autohide_dock": False,
     "compositor": False,
     "double_click_time": 500,
@@ -541,6 +542,10 @@ def apply_xfce_settings(cfg: Dict[str, Any]) -> List[str]:
     xfconf_set("xfce4-panel", "/plugins/plugin-1/category-icon-size", max(1, whisker_idx - 1), env=env, vtype="int")
 
     save_config(cfg)
+    try:
+        Path("/tmp/touch-shell-reload").write_text("1", encoding="utf-8")
+    except OSError:
+        pass
     logs.append("Saved Touch Desktop profile")
     return logs
 

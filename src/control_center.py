@@ -479,8 +479,10 @@ class TouchControlCenter(QMainWindow):
         lay_row.addWidget(self.btn_single)
         cl.addLayout(lay_row)
 
-        self.dock_slider = TouchSliderRow("Bottom Dock Height", 40, 84, self.cfg["dock_size"], " px", step=4, on_change=lambda v: self._set_cfg("dock_size", v))
+        self.nav_height_slider = TouchSliderRow("Android Nav Bar Height", 54, 160, int(self.cfg.get("nav_bar_height", 124)), " px", step=4, on_change=lambda v: self._set_cfg("nav_bar_height", v))
+        self.dock_slider = TouchSliderRow("Desktop Bottom Dock Height", 40, 84, self.cfg["dock_size"], " px", step=4, on_change=lambda v: self._set_cfg("dock_size", v))
         self.topbar_slider = TouchSliderRow("Top Status Bar Height", 28, 56, self.cfg["topbar_size"], " px", step=2, on_change=lambda v: self._set_cfg("topbar_size", v))
+        cl.addWidget(self.nav_height_slider)
         cl.addWidget(self.dock_slider)
         cl.addWidget(self.topbar_slider)
 
@@ -655,6 +657,7 @@ class TouchControlCenter(QMainWindow):
         self.btn_kbd_linux.setChecked(kbd_mode == "linux")
         self.btn_kbd_android.setChecked(kbd_mode == "android")
         self._refresh_bridge_status()
+        self.nav_height_slider.set_value(int(self.cfg.get("nav_bar_height", 124)))
         self.dock_slider.set_value(self.cfg["dock_size"])
         self.topbar_slider.set_value(self.cfg["topbar_size"])
         self.chk_autohide.setChecked(bool(self.cfg.get("autohide_dock", False)))

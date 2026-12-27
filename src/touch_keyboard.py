@@ -606,7 +606,8 @@ class SwypeKeyCanvas(QWidget):
 
             p.setBrush(bg)
             p.setPen(QPen(bdr, 1.0))
-            p.drawRoundedRect(r, 10.0, 10.0)
+            rad = max(10.0, min(18.0, r.height() * 0.16))
+            p.drawRoundedRect(r, rad, rad)
 
             disp = k
             if k == "SHIFT":
@@ -1295,23 +1296,23 @@ class TouchKeyboard(QWidget):
         )
 
     def _effective_kbd_height(self, sw: int, sh: int) -> int:
-        # Resolution-proportional fixed height with room for Gboard 1-0 number row + tall bottom spacebar!
+        # Matches exact Android Gboard height (~816px at 1080x2400) + our Linux toolbar/prediction rows!
         if sw > sh:
-            base_land = int(self.kbd_cfg.get("landscape_height", 260))
+            base_land = int(self.kbd_cfg.get("landscape_height", 270))
             scale = max(1.0, min(1.8, sh / 600.0))
             return min(int(sh * 0.48), int(round(base_land * scale)))
-        base_port = int(self.kbd_cfg.get("portrait_height", 420))
+        base_port = int(self.kbd_cfg.get("portrait_height", 454))
         scale = max(1.0, min(1.85, sw / 600.0))
-        return min(int(sh * 0.40), int(round(base_port * scale)))
+        return min(int(sh * 0.44), int(round(base_port * scale)))
 
     def show_keyboard(self):
         sw, sh = self._screen_size()
         self.nav_height = _read_live_nav_height(sw, sh)
         kh = self._effective_kbd_height(sw, sh)
-        scale = max(1.0, min(1.75, sw / 600.0))
-        # Scale utility bar & bottom spacebar heights proportionally so Spacebar is tall & chunky at 1080p!
-        util_h = int(round(38 * scale))
-        bot_h = int(round(56 * scale))
+        scale = max(1.0, min(1.8, sw / 600.0))
+        # Exact Android Gboard row proportions: prediction ~54px, Linux toolbar ~64px, bottom Spacebar row ~118px at 1080p!
+        util_h = int(round(36 * scale))
+        bot_h = int(round(66 * scale))
         for b in self.util_btns:
             b.setFixedHeight(util_h)
         for b in self.bot_btns:

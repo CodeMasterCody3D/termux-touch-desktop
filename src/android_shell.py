@@ -2237,9 +2237,14 @@ class AndroidShell(QWidget):
         set_dock_strut(int(self.winId()), self.nav_height, sw)
 
     def _compute_nav_height(self, sw: int, sh: int) -> int:
-        # Resolution-proportional NavBar height: ~58px at 600p, ~96px at 1080p
+        # Honor user's configured nav_bar_height (defined at 1080p baseline, scaled cleanly if at 600p)
+        try:
+            cfg_h = int(engine.load_config().get("nav_bar_height", 124))
+        except Exception:
+            cfg_h = 124
         short_side = min(sw, sh)
-        return max(54, min(104, int(round(short_side * 0.09))))
+        scale = min(1.0, short_side / 1080.0)
+        return max(48, min(170, int(round(cfg_h * scale))))
 
     def _publish_metrics(self, sw: int, sh: int):
         try:
@@ -2253,9 +2258,17 @@ class AndroidShell(QWidget):
 
     def _reposition(self):
         sw, sh = self._screen_rect()
+        reload_sig = Path("/tmp/touch-shell-reload")
+        forced_reload = False
+        if reload_sig.exists():
+            try:
+                reload_sig.unlink()
+            except OSError:
+                pass
+            forced_reload = True
         self.nav_height = self._compute_nav_height(sw, sh)
         target_y = sh - self.nav_height
-        size_changed = (sw, sh) != self._last_screen_size
+        size_changed = (sw, sh) != self._last_screen_size or forced_reload
 
         # Check if TouchKeyboard just closed -> immediately re-fit active window so it doesn't stay squished!
         kbd_closed_sig = Path("/tmp/touch-kbd-hidden")
