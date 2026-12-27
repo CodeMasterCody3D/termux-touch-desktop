@@ -1,0 +1,28 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Toggle Termux:X11 input mode between Simulated touchscreen and Trackpad
+PREF="/data/data/com.termux/files/usr/bin/termux-x11-preference"
+NOTIFY="/data/data/com.termux/files/usr/bin/notify-send"
+
+CUR=$("$PREF" list 2>/dev/null | grep '"touchMode"' | cut -d'"' -f4)
+if [ "$CUR" = "Trackpad" ]; then
+  NEXT="Simulated touchscreen"
+  LABEL="Direct Touchscreen Mode"
+  ICON="input-tablet"
+else
+  NEXT="Trackpad"
+  LABEL="Mouse Trackpad Mode"
+  ICON="input-mouse"
+fi
+
+"$PREF" "touchMode:$NEXT" >/dev/null 2>&1 || true
+
+# Update launcher icon so the top bar reflects current state
+DESK="$HOME/.config/xfce4/panel/launcher-8/touch-input-toggle.desktop"
+if [ -f "$DESK" ]; then
+  sed -i "s/^Icon=.*/Icon=$ICON/" "$DESK" 2>/dev/null || true
+fi
+
+if [ -x "$NOTIFY" ]; then
+  DISPLAY="${DISPLAY:-:0.0}" "$NOTIFY" -t 1800 -i "$ICON" "Input Mode" "$LABEL" 2>/dev/null || true
+fi
+echo "$LABEL"

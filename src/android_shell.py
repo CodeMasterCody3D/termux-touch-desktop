@@ -1,0 +1,2244 @@
+#!/usr/bin/env python3
+"""
+Android-Style Touch Shell for Termux:X11 + Debian PRoot.
+Provides:
+  - Bottom 3-Button Android Navigation Bar (Recents | Home | Back)
+  - Full-screen Android Home Launcher (4-col app grid, search, favorites dock)
+  - Full-screen Recent Apps Switcher with 1-tap Desktop Mode toggle
+"""
+
+import configparser
+import os
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from PyQt6.QtCore import QEasingCurve, QPoint, QSize, Qt, QThread, QTimer, QVariantAnimation, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
+from PyQt6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QScroller,
+    QSizePolicy,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import engine  # noqa: E402
+import android_bridge  # noqa: E402
+
+TERMUX_BIN = Path("/data/data/com.termux/files/usr/bin")
+XDOTOOL = str(TERMUX_BIN / "xdotool") if (TERMUX_BIN / "xdotool").exists() else "xdotool"
+PREVIEW_CACHE_DIR = Path.home() / ".cache" / "touch-desktop" / "previews"
+PREVIEW_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _preview_disk_path(app_class: str) -> Path:
+    safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", (app_class or "app").strip().lower()) or "app"
+    return PREVIEW_CACHE_DIR / f"{safe}.png"
+ICON_SEARCH_ROOTS = [
+    Path("/data/data/com.termux/files/usr/share/icons/breeze-dark"),
+    Path("/data/data/com.termux/files/usr/share/icons/Adwaita"),
+    Path("/data/data/com.termux/files/usr/share/icons/hicolor"),
+    Path("/usr/share/icons/breeze-dark"),
+    Path("/usr/share/icons/Adwaita"),
+    Path("/usr/share/icons/hicolor"),
+    Path("/data/data/com.termux/files/usr/share/pixmaps"),
+    Path("/usr/share/pixmaps"),
+]
+_ICON_CACHE: Dict[str, QIcon] = {}
+
+APP_DIRS = [
+    Path.home() / ".local/share/applications",
+    Path("/data/data/com.termux/files/usr/share/applications/pd_added"),
+    Path("/data/data/com.termux/files/usr/share/applications"),
+    Path("/usr/share/applications"),
+]
+
+PINNED_KEYWORDS = [
+    ("Hyperbolic", "Hyperbolic", "hyperbolic-pi", "utilities-terminal"),
+    ("Firefox", "Firefox", "firefox", "firefox"),
+    ("Files", "Files", "thunar", "system-file-manager"),
+    ("Terminal", "Terminal", "xfce4-terminal", "utilities-terminal"),
+    ("Settings", "Touch Settings", str(Path.home() / ".local/bin/touch-settings"), "preferences-system"),
+]
+
+
+def _make_letter_icon(letter: str, color_hex: str = "#4C9AFF") -> QIcon:
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setBrush(QColor(color_hex))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.drawRoundedRect(4, 4, 56, 56, 16, 16)
+    p.setPen(QColor("#FFFFFF"))
+    f = QFont("Noto Sans", 24, QFont.Weight.Bold)
+    p.setFont(f)
+    p.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, (letter or "A")[:1].upper())
+    p.end()
+    return QIcon(pm)
+
+
+def resolve_icon(icon_name: str, fallback_letter: str = "A") -> QIcon:
+    if not icon_name:
+        return _make_letter_icon(fallback_letter)
+    if icon_name in _ICON_CACHE:
+        return _ICON_CACHE[icon_name]
+
+    p = Path(icon_name)
+    if p.is_file():
+        ic = QIcon(str(p))
+        _ICON_CACHE[icon_name] = ic
+        return ic
+
+    # Try Qt theme icon first
+    ic = QIcon.fromTheme(icon_name)
+    if not ic.isNull():
+        _ICON_CACHE[icon_name] = ic
+        return ic
+
+    # Fast targeted search in common icon directories
+    exts = (".svg", ".png", ".xpm")
+    subdirs = (
+        "apps/48", "apps/64", "apps/32", "apps/scalable",
+        "48x48/apps", "64x64/apps", "scalable/apps",
+        "categories/48", "devices/48", "places/48", "preferences/32",
+        "actions/32", "status/32", "",
+    )
+    for root in ICON_SEARCH_ROOTS:
+        if not root.is_dir():
+            continue
+        for sub in subdirs:
+            base = root / sub if sub else root
+            if not base.is_dir():
+                continue
+            for ext in exts:
+                cand = base / f"{icon_name}{ext}"
+                if cand.is_file():
+                    ic = QIcon(str(cand))
+                    _ICON_CACHE[icon_name] = ic
+                    return ic
+
+    ic = _make_letter_icon(fallback_letter)
+    _ICON_CACHE[icon_name] = ic
+    return ic
+
+
+def load_desktop_apps() -> List[Dict[str, str]]:
+    seen = set()
+    apps = []
+    for d in APP_DIRS:
+        if not d.is_dir():
+            continue
+        for f in sorted(d.glob("*.desktop")):
+            cp = configparser.ConfigParser(interpolation=None)
+            try:
+                cp.read(f, encoding="utf-8")
+            except Exception:
+                continue
+            if "Desktop Entry" not in cp:
+                continue
+            e = cp["Desktop Entry"]
+            if e.get("Type", "") != "Application":
+                continue
+            if e.get("NoDisplay", "").lower() == "true" or e.get("Hidden", "").lower() == "true":
+                continue
+            name = e.get("Name", "").strip()
+            exec_cmd = e.get("Exec", "").strip()
+            if not name or not exec_cmd:
+                continue
+            # Clean desktop exec field codes (%f, %u, %F, %U, etc.)
+            exec_clean = re.sub(r"\s+%[fFuUdDnNickvm]", "", exec_cmd).strip()
+            key = name.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            apps.append({
+                "name": name,
+                "exec": exec_clean,
+                "icon": e.get("Icon", "").strip(),
+                "terminal": e.get("Terminal", "false").lower() == "true",
+            })
+    apps.sort(key=lambda a: a["name"].lower())
+    return apps
+
+
+def launch_command(cmd_str: str, in_terminal: bool = False) -> None:
+    env = engine.get_xfce_dbus_env()
+    try:
+        parts = shlex.split(cmd_str)
+    except Exception:
+        parts = [cmd_str]
+    if not parts:
+        return
+    if in_terminal:
+        tbin = str(TERMUX_BIN / "xfce4-terminal") if (TERMUX_BIN / "xfce4-terminal").exists() else "xfce4-terminal"
+        parts = [tbin, "-e", cmd_str]
+    else:
+        exe = parts[0]
+        if not os.path.isabs(exe) and (TERMUX_BIN / exe).exists():
+            parts[0] = str(TERMUX_BIN / exe)
+    try:
+        subprocess.Popen(parts, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception:
+        pass
+
+
+def get_open_windows() -> List[Dict[str, str]]:
+    """Return user-visible X11 windows from _NET_CLIENT_LIST."""
+    env = dict(os.environ)
+    env.setdefault("DISPLAY", ":0.0")
+    try:
+        out = subprocess.check_output(["xprop", "-root", "_NET_CLIENT_LIST"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=2)
+    except Exception:
+        return []
+    m = re.search(r"#\s*(.+)$", out)
+    if not m:
+        return []
+    win_ids = [w.strip() for w in m.group(1).split(",") if w.strip()]
+    results = []
+    skip_classes = {"xfce4-panel", "xfdesktop", "wrapper-2.0", "android_shell.py"}
+    for wid in win_ids:
+        try:
+            props = subprocess.check_output(
+                ["xprop", "-id", wid, "_NET_WM_NAME", "WM_NAME", "WM_CLASS", "_NET_WM_WINDOW_TYPE"],
+                env=env,
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=1.5,
+            )
+        except Exception:
+            continue
+        if "_NET_WM_WINDOW_TYPE_DOCK" in props or "_NET_WM_WINDOW_TYPE_DESKTOP" in props:
+            continue
+        cls_m = re.search(r'WM_CLASS\(STRING\)\s*=\s*"([^"]*)"(?:,\s*"([^"]*)")?', props)
+        wclass = (cls_m.group(2) or cls_m.group(1) or "").strip() if cls_m else ""
+        if wclass.lower() in skip_classes:
+            continue
+        name_m = re.search(r'_NET_WM_NAME\(UTF8_STRING\)\s*=\s*"(.*)"', props) or re.search(r'WM_NAME\(STRING\)\s*=\s*"(.*)"', props)
+        title = name_m.group(1).strip() if name_m else wclass or "Window"
+        if title in ("AndroidNavBar", "AndroidHome", "AndroidRecents", "AndroidSplitDivider", "AndroidFloatBubble", "AndroidFloatBorder", "TouchKeyboard", "AndroidContextPill", "AndroidEdgeSensor"):
+            continue
+        results.append({"id": wid, "title": title, "class": wclass})
+    return list(reversed(results))
+
+
+def x11_set_window_bounds(wid_hex: str, x: int, y: int, w: int, h: int, above: Optional[bool] = None) -> None:
+    """Unmaximize and position/resize an X11 window cleanly."""
+    env = dict(os.environ)
+    env.setdefault("DISPLAY", ":0.0")
+    try:
+        subprocess.run([XDOTOOL, "windowstate", "--remove", "MAXIMIZED_VERT", wid_hex], env=env, capture_output=True, timeout=1.2)
+        subprocess.run([XDOTOOL, "windowstate", "--remove", "MAXIMIZED_HORZ", wid_hex], env=env, capture_output=True, timeout=1.2)
+        if above is True:
+            subprocess.run([XDOTOOL, "windowstate", "--add", "ABOVE", wid_hex], env=env, capture_output=True, timeout=1.2)
+        elif above is False:
+            subprocess.run([XDOTOOL, "windowstate", "--remove", "ABOVE", wid_hex], env=env, capture_output=True, timeout=1.2)
+        subprocess.run([XDOTOOL, "windowmove", wid_hex, str(int(x)), str(int(y))], env=env, capture_output=True, timeout=1.2)
+        subprocess.run([XDOTOOL, "windowsize", wid_hex, str(max(160, int(w))), str(max(140, int(h)))], env=env, capture_output=True, timeout=1.2)
+    except Exception:
+        pass
+
+
+def x11_maximize_window(wid_hex: str) -> None:
+    env = dict(os.environ)
+    env.setdefault("DISPLAY", ":0.0")
+    try:
+        subprocess.run([XDOTOOL, "windowstate", "--remove", "ABOVE", wid_hex], env=env, capture_output=True, timeout=1.2)
+        subprocess.run([XDOTOOL, "windowstate", "--add", "MAXIMIZED_VERT", wid_hex], env=env, capture_output=True, timeout=1.2)
+        subprocess.run([XDOTOOL, "windowstate", "--add", "MAXIMIZED_HORZ", wid_hex], env=env, capture_output=True, timeout=1.2)
+    except Exception:
+        pass
+
+
+def x11_refit_maximized_window(wid_hex: str) -> None:
+    """Cleanly re-maximize a window so it snaps to the new screen geometry after rotation or keyboard close."""
+    env = dict(os.environ)
+    env.setdefault("DISPLAY", ":0.0")
+    try:
+        subprocess.run([XDOTOOL, "windowstate", "--remove", "MAXIMIZED_VERT", wid_hex], env=env, capture_output=True, timeout=1.2)
+        subprocess.run([XDOTOOL, "windowstate", "--remove", "MAXIMIZED_HORZ", wid_hex], env=env, capture_output=True, timeout=1.2)
+        subprocess.run([XDOTOOL, "windowstate", "--add", "MAXIMIZED_VERT", wid_hex], env=env, capture_output=True, timeout=1.2)
+        subprocess.run([XDOTOOL, "windowstate", "--add", "MAXIMIZED_HORZ", wid_hex], env=env, capture_output=True, timeout=1.2)
+    except Exception:
+        pass
+
+
+class EdgeSwipeRevealStrip(QWidget):
+    """Thin invisible bottom-edge swipe sensor for fullscreen video/immersive mode: swipe UP to slide NavBar in."""
+
+    def __init__(self, on_reveal):
+        super().__init__()
+        self.on_reveal = on_reveal
+        self.setWindowTitle("AndroidEdgeSensor")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setStyleSheet("background-color: rgba(0, 0, 0, 1);")
+        self._start_y: Optional[float] = None
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self._start_y = ev.globalPosition().y()
+            ev.accept()
+            return
+        super().mousePressEvent(ev)
+
+    def mouseMoveEvent(self, ev):
+        if self._start_y is not None:
+            if (self._start_y - ev.globalPosition().y()) > 22.0:
+                self._start_y = None
+                self.on_reveal()
+            ev.accept()
+            return
+        super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        self._start_y = None
+        super().mouseReleaseEvent(ev)
+
+
+def x11_activate_window(wid_hex: str) -> None:
+    env = dict(os.environ)
+    env.setdefault("DISPLAY", ":0.0")
+    try:
+        subprocess.run([XDOTOOL, "windowactivate", wid_hex], env=env, capture_output=True, timeout=1.5)
+        subprocess.run([XDOTOOL, "windowraise", wid_hex], env=env, capture_output=True, timeout=1.2)
+    except Exception:
+        pass
+
+
+def x11_minimize_window(wid_hex: str) -> None:
+    env = dict(os.environ)
+    env.setdefault("DISPLAY", ":0.0")
+    try:
+        subprocess.run([XDOTOOL, "windowminimize", wid_hex], env=env, capture_output=True, timeout=1.2)
+    except Exception:
+        pass
+
+
+class SplitDividerBar(QWidget):
+    """Orientation-aware draggable Android Split-Screen divider bar (Horizontal in Portrait, Vertical in Landscape)."""
+
+    def __init__(self, shell):
+        super().__init__()
+        self.shell = shell
+        self.setWindowTitle("AndroidSplitDivider")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.bar_thickness = 22
+        self._dragging = False
+        self._is_landscape: Optional[bool] = None
+
+        self.setStyleSheet("""
+            QWidget { background-color: #101521; border: 1px solid #2A354E; }
+            QLabel#GrabPill { background-color: #DCE4F2; border-radius: 3px; border: none; }
+            QPushButton#ExitSplit {
+                background-color: #262F44; color: #FFFFFF; border: none;
+                border-radius: 8px; font-size: 11px; font-weight: 700; padding: 0px 6px;
+            }
+        """)
+        self.set_orientation(False)
+
+    def set_orientation(self, is_landscape: bool):
+        if self._is_landscape is is_landscape:
+            return
+        self._is_landscape = is_landscape
+        old = self.layout()
+        if old is not None:
+            while old.count():
+                item = old.takeAt(0)
+                w = item.widget()
+                if w:
+                    w.deleteLater()
+            QWidget().setLayout(old)
+
+        if is_landscape:
+            lay = QVBoxLayout(self)
+            lay.setContentsMargins(2, 10, 2, 10)
+            lay.setSpacing(6)
+            btn_x = QPushButton("✕")
+            btn_x.setObjectName("ExitSplit")
+            btn_x.setFixedSize(18, 22)
+            btn_x.setToolTip("Exit Split Screen")
+            btn_x.clicked.connect(self.shell.exit_split_screen)
+            lay.addWidget(btn_x, 0, Qt.AlignmentFlag.AlignCenter)
+            lay.addStretch(1)
+            pill = QLabel()
+            pill.setObjectName("GrabPill")
+            pill.setFixedSize(5, 64)
+            lay.addWidget(pill, 0, Qt.AlignmentFlag.AlignCenter)
+            lay.addStretch(1)
+        else:
+            lay = QHBoxLayout(self)
+            lay.setContentsMargins(10, 2, 10, 2)
+            lay.setSpacing(6)
+            lay.addStretch(1)
+            pill = QLabel()
+            pill.setObjectName("GrabPill")
+            pill.setFixedSize(64, 5)
+            lay.addWidget(pill, 0, Qt.AlignmentFlag.AlignCenter)
+            lay.addStretch(1)
+            btn_x = QPushButton("✕ Exit Split")
+            btn_x.setObjectName("ExitSplit")
+            btn_x.setFixedHeight(18)
+            btn_x.clicked.connect(self.shell.exit_split_screen)
+            lay.addWidget(btn_x)
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            ev.accept()
+            return
+        super().mousePressEvent(ev)
+
+    def mouseMoveEvent(self, ev):
+        if self._dragging:
+            gp = ev.globalPosition().toPoint()
+            self.shell.update_split_position(gp.x(), gp.y(), live=True)
+            ev.accept()
+            return
+        super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        if self._dragging:
+            self._dragging = False
+            gp = ev.globalPosition().toPoint()
+            self.shell.update_split_position(gp.x(), gp.y(), live=False)
+            ev.accept()
+            return
+        super().mouseReleaseEvent(ev)
+
+
+class _BorderStrip(QWidget):
+    """One glowing edge strip of a FloatingBorderController (supports drag-move on top-middle, resize everywhere else)."""
+
+    def __init__(self, ctrl, role: str):
+        super().__init__()
+        self.ctrl = ctrl
+        self.role = role  # "top", "bottom", "left", "right"
+        self.setWindowTitle("AndroidFloatBorder")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self._press_gp: Optional[QPoint] = None
+        self._start_rect: Tuple[int, int, int, int] = (0, 0, 300, 300)
+        self._mode: str = ""  # "move" or edge combo ("l","r","t","b")
+
+        if role == "top":
+            self.setStyleSheet("""
+                QWidget { background-color: #1A2438; border: 2px solid #4C9AFF; border-top-left-radius: 10px; border-top-right-radius: 10px; }
+                QLabel#DragPill { background-color: #6DB3FF; border-radius: 3px; border: none; }
+                QPushButton#MiniBtn { background: #26334E; color: #FFFFFF; border: none; border-radius: 7px; font-size: 12px; font-weight: 700; padding: 0 6px; }
+            """)
+            lay = QHBoxLayout(self)
+            lay.setContentsMargins(6, 2, 6, 2)
+            lay.setSpacing(4)
+            lay.addStretch(1)
+            self.drag_pill = QLabel()
+            self.drag_pill.setObjectName("DragPill")
+            self.drag_pill.setFixedSize(76, 6)
+            self.drag_pill.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            lay.addWidget(self.drag_pill, 0, Qt.AlignmentFlag.AlignCenter)
+            lay.addStretch(1)
+            btn_min = QPushButton("—")
+            btn_min.setObjectName("MiniBtn")
+            btn_min.setFixedSize(26, 20)
+            btn_min.setToolTip("Minimize to Floating Bubble")
+            btn_min.clicked.connect(self.ctrl.minimize_to_bubble)
+            btn_exit = QPushButton("✕")
+            btn_exit.setObjectName("MiniBtn")
+            btn_exit.setFixedSize(26, 20)
+            btn_exit.setToolTip("Exit Floating Mode")
+            btn_exit.clicked.connect(self.ctrl.exit_float)
+            lay.addWidget(btn_min)
+            lay.addWidget(btn_exit)
+        else:
+            self.setStyleSheet("QWidget { background-color: #4C9AFF; }")
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self._press_gp = ev.globalPosition().toPoint()
+            self._start_rect = self.ctrl.rect
+            lx = ev.position().toPoint().x()
+            if self.role == "top":
+                # Top-middle 44% moves the floating window; left/right ends resize!
+                w = max(1, self.width())
+                if w * 0.28 <= lx <= w * 0.72:
+                    self._mode = "move"
+                elif lx < w * 0.28:
+                    self._mode = "tl"
+                else:
+                    self._mode = "tr"
+            elif self.role == "bottom":
+                w = max(1, self.width())
+                if lx < 36:
+                    self._mode = "bl"
+                elif lx > w - 36:
+                    self._mode = "br"
+                else:
+                    self._mode = "b"
+            elif self.role == "left":
+                self._mode = "l"
+            elif self.role == "right":
+                self._mode = "r"
+            ev.accept()
+            return
+        super().mousePressEvent(ev)
+
+    def mouseMoveEvent(self, ev):
+        if self._press_gp is not None:
+            gp = ev.globalPosition().toPoint()
+            dx = gp.x() - self._press_gp.x()
+            dy = gp.y() - self._press_gp.y()
+            self.ctrl.apply_drag(self._start_rect, self._mode, dx, dy, live=True)
+            ev.accept()
+            return
+        super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        if self._press_gp is not None:
+            gp = ev.globalPosition().toPoint()
+            dx = gp.x() - self._press_gp.x()
+            dy = gp.y() - self._press_gp.y()
+            self._press_gp = None
+            self.ctrl.apply_drag(self._start_rect, self._mode, dx, dy, live=False)
+            ev.accept()
+            return
+        super().mouseReleaseEvent(ev)
+
+
+class FloatingBorderController:
+    """Visible glowing resizable border around a Floating App, with a dedicated top-middle drag handle."""
+
+    def __init__(self, shell, bubble: "FloatingAppBubble"):
+        self.shell = shell
+        self.bubble = bubble
+        self.wid = bubble.wid
+        self.top_h = 26
+        self.edge_w = 10
+        self.rect: Tuple[int, int, int, int] = (40, 80, 480, 520)
+        self._last_apply = 0.0
+        self.strips = {
+            "top": _BorderStrip(self, "top"),
+            "bottom": _BorderStrip(self, "bottom"),
+            "left": _BorderStrip(self, "left"),
+            "right": _BorderStrip(self, "right"),
+        }
+
+    def sync_to_rect(self, x: int, y: int, w: int, h: int):
+        self.rect = (x, y, w, h)
+        ew = self.edge_w
+        th = self.top_h
+        self.strips["top"].setGeometry(x - ew, y - th, w + ew * 2, th)
+        self.strips["bottom"].setGeometry(x - ew, y + h, w + ew * 2, ew)
+        self.strips["left"].setGeometry(x - ew, y, ew, h)
+        self.strips["right"].setGeometry(x + w, y, ew, h)
+
+    def show(self):
+        for s in self.strips.values():
+            s.show()
+            s.raise_()
+
+    def hide(self):
+        for s in self.strips.values():
+            s.hide()
+
+    def destroy(self):
+        for s in self.strips.values():
+            s.hide()
+            s.deleteLater()
+
+    def minimize_to_bubble(self):
+        if not self.bubble.is_minimized:
+            self.bubble.toggle_popup()
+
+    def exit_float(self):
+        self.shell.remove_floating_app(self.wid)
+
+    def apply_drag(self, start_rect: Tuple[int, int, int, int], mode: str, dx: int, dy: int, live: bool):
+        import time as _t
+        now = _t.monotonic()
+        if live and (now - self._last_apply) < 0.045:
+            return
+        self._last_apply = now
+
+        sw, sh = self.shell._screen_rect()
+        min_y = self.shell.topbar_height + self.top_h
+        max_y = sh - self.shell.nav_height - self.edge_w
+        sx, sy, sw0, sh0 = start_rect
+        nx, ny, nw, nh = sx, sy, sw0, sh0
+
+        if mode == "move":
+            nx = max(self.edge_w, min(sw - sw0 - self.edge_w, sx + dx))
+            ny = max(min_y, min(max_y - sh0, sy + dy))
+        else:
+            if "l" in mode:
+                new_w = max(240, sw0 - dx)
+                nx = sx + (sw0 - new_w)
+                nw = new_w
+            if "r" in mode:
+                nw = max(240, min(sw - sx - self.edge_w, sw0 + dx))
+            if "t" in mode:
+                new_h = max(200, sh0 - dy)
+                ny = max(min_y, sy + (sh0 - new_h))
+                nh = (sy + sh0) - ny
+            if "b" in mode:
+                nh = max(200, min(max_y - sy, sh0 + dy))
+
+        self.sync_to_rect(nx, ny, nw, nh)
+        x11_set_window_bounds(self.wid, nx, ny, nw, nh, above=True)
+        for s in self.strips.values():
+            s.raise_()
+
+
+class FloatingAppBubble(QWidget):
+    """
+    Android-style draggable Floating Bubble Icon for a floating pop-up app:
+    - 1-finger drag: move bubble anywhere on screen (snaps to screen edge on release)
+    - 1-finger tap: toggles floating pop-up window open over top vs minimized to bubble
+    - Drag to bottom nav area: exits floating mode and restores window cleanly
+    """
+
+    def __init__(self, shell, win_info: Dict[str, str]):
+        super().__init__()
+        self.shell = shell
+        self.win_info = win_info
+        self.wid = win_info["id"]
+        self.is_minimized = False
+        self.border = FloatingBorderController(shell, self)
+        self._press_global: Optional[QPoint] = None
+        self._start_pos: Optional[QPoint] = None
+        self._moved = False
+
+        self.setWindowTitle("AndroidFloatBubble")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFixedSize(62, 62)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(3, 3, 3, 3)
+        self.badge = QLabel()
+        self.badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.badge.setFixedSize(56, 56)
+        ic = resolve_icon(win_info["class"].lower(), win_info["title"])
+        self.badge.setPixmap(ic.pixmap(34, 34))
+        self.badge.setStyleSheet("""
+            QLabel {
+                background-color: rgba(22, 28, 42, 240);
+                border: 2px solid #4C9AFF;
+                border-radius: 28px;
+            }
+        """)
+        lay.addWidget(self.badge)
+
+    def _update_badge_ring(self):
+        bdr = "#4C9AFF" if not self.is_minimized else "#8A97B0"
+        self.badge.setStyleSheet(f"""
+            QLabel {{
+                background-color: rgba(22, 28, 42, 240);
+                border: 2px solid {bdr};
+                border-radius: 28px;
+            }}
+        """)
+
+    def toggle_popup(self):
+        if self.is_minimized:
+            self.is_minimized = False
+            x, y, w, h = self.border.rect
+            x11_set_window_bounds(self.wid, x, y, w, h, above=True)
+            x11_activate_window(self.wid)
+            self.border.sync_to_rect(x, y, w, h)
+            self.border.show()
+        else:
+            self.is_minimized = True
+            self.border.hide()
+            x11_minimize_window(self.wid)
+        self._update_badge_ring()
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self._press_global = ev.globalPosition().toPoint()
+            self._start_pos = self.pos()
+            self._moved = False
+            ev.accept()
+            return
+        super().mousePressEvent(ev)
+
+    def mouseMoveEvent(self, ev):
+        if self._press_global is not None and self._start_pos is not None:
+            delta = ev.globalPosition().toPoint() - self._press_global
+            if abs(delta.x()) > 8 or abs(delta.y()) > 8:
+                self._moved = True
+            if self._moved:
+                sw, sh = self.shell._screen_rect()
+                nx = max(4, min(sw - self.width() - 4, self._start_pos.x() + delta.x()))
+                ny = max(self.shell.topbar_height + 4, min(sh - self.height() - 4, self._start_pos.y() + delta.y()))
+                self.move(nx, ny)
+            ev.accept()
+            return
+        super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        if self._press_global is not None:
+            self._press_global = None
+            self._start_pos = None
+            if not self._moved:
+                self.toggle_popup()
+            else:
+                sw, sh = self.shell._screen_rect()
+                # Dragging to very bottom exits floating mode
+                if self.y() + self.height() >= sh - self.shell.nav_height - 10:
+                    self.shell.remove_floating_app(self.wid)
+                    return
+                # Snap neatly to nearest left or right edge
+                snap_x = 8 if (self.x() + self.width() // 2) < (sw // 2) else (sw - self.width() - 8)
+                self.move(snap_x, self.y())
+            ev.accept()
+            return
+        super().mouseReleaseEvent(ev)
+
+
+def set_dock_strut(win_id: int, bottom_h: int, screen_w: int) -> None:
+    env = dict(os.environ)
+    env.setdefault("DISPLAY", ":0.0")
+    wid = hex(win_id)
+    try:
+        subprocess.run(
+            ["xprop", "-id", wid, "-f", "_NET_WM_WINDOW_TYPE", "32a", "-set", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DOCK"],
+            env=env, capture_output=True, timeout=2,
+        )
+        subprocess.run(
+            ["xprop", "-id", wid, "-f", "_NET_WM_STATE", "32a", "-set", "_NET_WM_STATE", "_NET_WM_STATE_STICKY,_NET_WM_STATE_ABOVE,_NET_WM_STATE_SKIP_TASKBAR,_NET_WM_STATE_SKIP_PAGER"],
+            env=env, capture_output=True, timeout=2,
+        )
+        strut = f"0, 0, 0, {bottom_h}, 0, 0, 0, 0, 0, 0, 0, {max(0, screen_w - 1)}"
+        subprocess.run(
+            ["xprop", "-id", wid, "-f", "_NET_WM_STRUT_PARTIAL", "32c", "-set", "_NET_WM_STRUT_PARTIAL", strut],
+            env=env, capture_output=True, timeout=2,
+        )
+        subprocess.run(
+            ["xprop", "-id", wid, "-f", "_NET_WM_STRUT", "32c", "-set", "_NET_WM_STRUT", f"0, 0, 0, {bottom_h}"],
+            env=env, capture_output=True, timeout=2,
+        )
+    except Exception:
+        pass
+
+
+class HomeOverlay(QWidget):
+    def __init__(self, shell):
+        super().__init__()
+        self.shell = shell
+        self.setWindowTitle("AndroidHome")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.all_apps = load_desktop_apps()
+        self.show_android_apps = False
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 14, 14, 12)
+        lay.setSpacing(12)
+
+        # Top row: Search + Linux/Android Toggle + Desktop Mode
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Search apps…")
+        self.search.setMinimumHeight(44)
+        self.search.textChanged.connect(self._populate_grid)
+        self.search.mousePressEvent = self._on_search_tap
+        top.addWidget(self.search, 1)
+
+        self.btn_android_tab = QPushButton("Android")
+        self.btn_android_tab.setObjectName("ModePill")
+        self.btn_android_tab.setCheckable(True)
+        self.btn_android_tab.setMinimumHeight(44)
+        self.btn_android_tab.clicked.connect(self._toggle_android_tab)
+        top.addWidget(self.btn_android_tab)
+
+        btn_desk = QPushButton("🖥 Desktop")
+        btn_desk.setObjectName("ModePill")
+        btn_desk.setMinimumHeight(44)
+        btn_desk.clicked.connect(self.shell.switch_to_desktop_mode)
+        top.addWidget(btn_desk)
+        lay.addLayout(top)
+
+        # Scrollable 4-column Android App Grid
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        QScroller.grabGesture(self.scroll.viewport(), QScroller.ScrollerGestureType.LeftMouseButtonGesture)
+        self.grid_host = QWidget()
+        self.grid = QGridLayout(self.grid_host)
+        self.grid.setSpacing(10)
+        self.grid.setContentsMargins(2, 2, 2, 12)
+        self.scroll.setWidget(self.grid_host)
+        lay.addWidget(self.scroll, 1)
+
+        # Pinned Favorites Dock
+        fav_bar = QFrame()
+        fav_bar.setObjectName("FavDock")
+        fav_lay = QHBoxLayout(fav_bar)
+        fav_lay.setContentsMargins(8, 8, 8, 8)
+        fav_lay.setSpacing(6)
+        for short_label, match_name, fallback_cmd, fallback_icon in PINNED_KEYWORDS:
+            app_match = next((a for a in self.all_apps if match_name.lower() in a["name"].lower()), None)
+            cmd = app_match["exec"] if app_match else fallback_cmd
+            ic_name = app_match["icon"] if app_match else fallback_icon
+            tb = QToolButton()
+            tb.setObjectName("AppTile")
+            tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            tb.setText(short_label)
+            tb.setIcon(resolve_icon(ic_name, short_label))
+            tb.setIconSize(QSize(38, 38))
+            tb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            tb.setMinimumHeight(68)
+            tb.clicked.connect(lambda checked, c=cmd: self._open_app(c, False))
+            fav_lay.addWidget(tb)
+        lay.addWidget(fav_bar)
+
+        self._populate_grid()
+
+    def _on_search_tap(self, ev):
+        QLineEdit.mousePressEvent(self.search, ev)
+        try:
+            Path("/tmp/touch-kbd-open").write_text("1", encoding="utf-8")
+        except OSError:
+            pass
+
+    def _toggle_android_tab(self):
+        self.show_android_apps = self.btn_android_tab.isChecked()
+        self.btn_android_tab.setText("Linux" if self.show_android_apps else "Android")
+        self._populate_grid(self.search.text())
+
+    def _populate_grid(self, query: str = ""):
+        while self.grid.count():
+            item = self.grid.takeAt(0)
+            w = item.widget()
+            if w:
+                w.deleteLater()
+        q = query.strip().lower()
+        cols = 4
+        if self.show_android_apps:
+            a_apps = [a for a in android_bridge.get_android_apps() if (not q or q in a["name"].lower())]
+            for idx, app in enumerate(a_apps):
+                tb = QToolButton()
+                tb.setObjectName("AppTile")
+                tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+                label = app["name"][:12] + "…" if len(app["name"]) > 13 else app["name"]
+                tb.setText(label)
+                tb.setIcon(_make_letter_icon(app["name"], "#2EB872"))
+                tb.setIconSize(QSize(42, 42))
+                tb.setMinimumHeight(82)
+                tb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                tb.clicked.connect(
+                    lambda checked, pkg=app["package"], nm=app["name"], act=app.get("activity", ""): self._open_android_app(pkg, nm, act)
+                )
+                self.grid.addWidget(tb, idx // cols, idx % cols)
+            return
+
+        filtered = [a for a in self.all_apps if (not q or q in a["name"].lower())]
+        for idx, app in enumerate(filtered):
+            tb = QToolButton()
+            tb.setObjectName("AppTile")
+            tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            label = app["name"]
+            if len(label) > 13:
+                label = label[:12] + "…"
+            tb.setText(label)
+            tb.setIcon(resolve_icon(app["icon"], app["name"]))
+            tb.setIconSize(QSize(42, 42))
+            tb.setMinimumHeight(82)
+            tb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            tb.clicked.connect(lambda checked, c=app["exec"], t=app["terminal"]: self._open_app(c, t))
+            self.grid.addWidget(tb, idx // cols, idx % cols)
+
+    def _open_android_app(self, package: str, name: str, activity: str = ""):
+        self.hide()
+        android_bridge.launch_android_app(package, name, activity)
+
+    def _open_app(self, cmd: str, in_term: bool):
+        self.hide()
+        launch_command(cmd, in_term)
+
+    def refresh_and_show(self, x: int, y: int, w: int, h: int):
+        self.all_apps = load_desktop_apps()
+        self.search.clear()
+        self._populate_grid()
+        self.setGeometry(x, y, w, h)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+
+def get_window_geometry(wid_hex: str) -> Optional[Tuple[int, int, int, int]]:
+    """Return (x, y, width, height) of an X11 window via xwininfo."""
+    env = dict(os.environ)
+    env.setdefault("DISPLAY", ":0.0")
+    try:
+        out = subprocess.check_output(["xwininfo", "-id", wid_hex], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.5)
+    except Exception:
+        return None
+    mx = re.search(r"Absolute upper-left X:\s*(-?\d+)", out)
+    my = re.search(r"Absolute upper-left Y:\s*(-?\d+)", out)
+    mw = re.search(r"Width:\s*(\d+)", out)
+    mh = re.search(r"Height:\s*(\d+)", out)
+    if mx and my and mw and mh:
+        return int(mx.group(1)), int(my.group(1)), int(mw.group(1)), int(mh.group(1))
+    return None
+
+
+def get_active_window_hex() -> Optional[str]:
+    env = dict(os.environ)
+    env.setdefault("DISPLAY", ":0.0")
+    try:
+        dec = subprocess.check_output([XDOTOOL, "getactivewindow"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.0).strip()
+        if dec.isdigit():
+            return hex(int(dec))
+    except Exception:
+        pass
+    return None
+
+
+def capture_window_pixmap(wid_hex: str) -> Optional[QPixmap]:
+    """Capture ONLY the exact bounds of a specific X11 window (never the whole screen)."""
+    scr = QApplication.primaryScreen()
+    if not scr:
+        return None
+    geom = get_window_geometry(wid_hex)
+    if not geom:
+        return None
+    x, y, w, h = geom
+    if w < 40 or h < 40:
+        return None
+    try:
+        wid_int = int(wid_hex, 16)
+        pm = scr.grabWindow(wid_int, 0, 0, w, h)
+        if not pm.isNull() and pm.width() > 20 and pm.height() > 20:
+            return pm
+    except Exception:
+        pass
+    return None
+
+
+class RecentAppCard(QFrame):
+    """Sleek Android-style preview card (no close button; gestures handled by carousel)."""
+
+    def __init__(self, win_info: Dict[str, str], preview_pm: Optional[QPixmap], card_w: int, card_h: int):
+        super().__init__()
+        self.win_info = win_info
+        self.wid = win_info["id"]
+        self.setObjectName("RecentCard")
+        self.setFixedSize(card_w, card_h)
+        # Let parent carousel receive ALL 1-finger touch/mouse gestures cleanly
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 12, 14, 14)
+        lay.setSpacing(10)
+
+        # Clean Android card header: Icon + App Title only (no X button)
+        hdr = QHBoxLayout()
+        hdr.setSpacing(10)
+        icon_lbl = QLabel()
+        ic = resolve_icon(win_info["class"].lower(), win_info["title"])
+        icon_lbl.setPixmap(ic.pixmap(30, 30))
+        icon_lbl.setFixedSize(32, 32)
+        hdr.addWidget(icon_lbl)
+
+        title = win_info["title"]
+        if len(title) > 30:
+            title = title[:29] + "…"
+        title_lbl = QLabel(title)
+        title_lbl.setObjectName("CardHdrTitle")
+        hdr.addWidget(title_lbl, 1)
+        lay.addLayout(hdr)
+
+        # Sleek full-bleed live window preview (ALWAYS preserves portrait/landscape phone card aspect ratio!)
+        prev_w = max(120, card_w - 28)
+        prev_h = max(180, card_h - 86)
+        self.prev_lbl = QLabel()
+        self.prev_lbl.setObjectName("PreviewBox")
+        self.prev_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.prev_lbl.setFixedSize(prev_w, prev_h)
+        if preview_pm and not preview_pm.isNull() and preview_pm.width() > 20 and preview_pm.height() > 20:
+            scaled = preview_pm.scaled(
+                prev_w - 4,
+                prev_h - 4,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            self.prev_lbl.setPixmap(scaled)
+        else:
+            # Render a full-height vertical/horizontal placeholder surface so the card NEVER collapses to a square
+            canvas = QPixmap(prev_w - 4, prev_h - 4)
+            canvas.fill(QColor("#0F1420"))
+            p = QPainter(canvas)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            ic_pm = ic.pixmap(96, 96)
+            p.drawPixmap((canvas.width() - ic_pm.width()) // 2, (canvas.height() - ic_pm.height()) // 2 - 20, ic_pm)
+            p.setPen(QColor("#8E9BB5"))
+            p.setFont(QFont("Noto Sans", 12, QFont.Weight.DemiBold))
+            p.drawText(
+                0,
+                (canvas.height() + ic_pm.height()) // 2 - 6,
+                canvas.width(),
+                32,
+                Qt.AlignmentFlag.AlignCenter,
+                (win_info["class"] or win_info["title"])[:26],
+            )
+            p.end()
+            self.prev_lbl.setPixmap(canvas)
+        lay.addWidget(self.prev_lbl, 1, Qt.AlignmentFlag.AlignCenter)
+
+        hint = QLabel("Swipe ◀ ▶ to switch  •  Swipe ↑ to close")
+        hint.setObjectName("CardHint")
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(hint)
+
+
+class AndroidRecentsCarousel(QWidget):
+    """
+    True 1-finger Android-style Recents Carousel:
+    - Shows 1 centered card (~78% screen width) with slivers of adjacent cards peeking on left/right.
+    - 1-finger horizontal drag smoothly slides and snaps between cards.
+    - 1-finger vertical swipe UP lifts the active card and asks confirmation before closing.
+    - 1-finger tap opens the centered card (or slides to an adjacent sliver card).
+    """
+
+    def __init__(self, on_activate, on_close_confirm):
+        super().__init__()
+        self.on_activate = on_activate
+        self.on_close_confirm = on_close_confirm
+        self.cards: List[RecentAppCard] = []
+        self.current_index: int = 0
+        self.scroll_x: float = 0.0
+        self.lift_y: float = 0.0
+        self._gap: int = 16
+        self._card_w: int = 440
+        self._card_h: int = 560
+
+        self._press_pos: Optional[QPoint] = None
+        self._start_scroll_x: float = 0.0
+        self._gesture_axis: Optional[str] = None  # "h" or "v"
+
+        self._anim_x = QVariantAnimation(self)
+        self._anim_x.setDuration(220)
+        self._anim_x.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim_x.valueChanged.connect(self._on_anim_x)
+
+        self._anim_y = QVariantAnimation(self)
+        self._anim_y.setDuration(180)
+        self._anim_y.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim_y.valueChanged.connect(self._on_anim_y)
+
+        self.empty_lbl = QLabel("No recent apps\n\nTap ○ Home to open an app", self)
+        self.empty_lbl.setObjectName("EmptyLbl")
+        self.empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_lbl.hide()
+
+    def _compute_metrics(self):
+        w = max(320, self.width())
+        h = max(320, self.height())
+        # ~78% width shows 1 main card + sleek slivers of prev/next cards on both edges
+        self._card_w = max(260, min(560, int(w * 0.78)))
+        self._card_h = max(280, h - 24)
+        self._gap = max(14, int(w * 0.03))
+
+    def _step(self) -> int:
+        return self._card_w + self._gap
+
+    def set_windows(self, wins: List[Dict[str, str]], grab_fn):
+        for c in self.cards:
+            c.deleteLater()
+        self.cards.clear()
+        self._compute_metrics()
+
+        if not wins:
+            self.current_index = 0
+            self.scroll_x = 0.0
+            self.lift_y = 0.0
+            self.empty_lbl.setGeometry(0, 0, self.width(), self.height())
+            self.empty_lbl.show()
+            return
+
+        self.empty_lbl.hide()
+        for info in wins:
+            pm = grab_fn(info["id"], info.get("class", ""))
+            card = RecentAppCard(info, pm, self._card_w, self._card_h)
+            card.setParent(self)
+            card.show()
+            self.cards.append(card)
+
+        self.current_index = max(0, min(self.current_index, len(self.cards) - 1))
+        self.scroll_x = float(self.current_index * self._step())
+        self.lift_y = 0.0
+        self._layout_cards()
+
+    def _layout_cards(self):
+        if not self.cards:
+            self.empty_lbl.setGeometry(0, 0, self.width(), self.height())
+            return
+        center_x = (self.width() - self._card_w) / 2.0
+        base_y = (self.height() - self._card_h) / 2.0
+        step = self._step()
+        for i, card in enumerate(self.cards):
+            x = int(round(center_x + i * step - self.scroll_x))
+            y = int(round(base_y + (self.lift_y if i == self.current_index else 0.0)))
+            card.move(x, y)
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._compute_metrics()
+        self.scroll_x = float(self.current_index * self._step())
+        self._layout_cards()
+
+    def _on_anim_x(self, val):
+        self.scroll_x = float(val)
+        self._layout_cards()
+
+    def _on_anim_y(self, val):
+        self.lift_y = float(val)
+        self._layout_cards()
+
+    def _snap_to(self, idx: int):
+        if not self.cards:
+            return
+        idx = max(0, min(idx, len(self.cards) - 1))
+        self.current_index = idx
+        target = float(idx * self._step())
+        self._anim_x.stop()
+        self._anim_x.setStartValue(self.scroll_x)
+        self._anim_x.setEndValue(target)
+        self._anim_x.start()
+
+    def _spring_y_back(self):
+        self._anim_y.stop()
+        self._anim_y.setStartValue(self.lift_y)
+        self._anim_y.setEndValue(0.0)
+        self._anim_y.start()
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton and self.cards:
+            self._anim_x.stop()
+            self._anim_y.stop()
+            self._press_pos = ev.position().toPoint()
+            self._start_scroll_x = self.scroll_x
+            self._gesture_axis = None
+            ev.accept()
+            return
+        super().mousePressEvent(ev)
+
+    def mouseMoveEvent(self, ev):
+        if self._press_pos is not None and self.cards:
+            cur = ev.position().toPoint()
+            dx = cur.x() - self._press_pos.x()
+            dy = cur.y() - self._press_pos.y()
+
+            if self._gesture_axis is None:
+                if abs(dx) > 10 or abs(dy) > 10:
+                    self._gesture_axis = "v" if (dy < -10 and abs(dy) > abs(dx) * 1.15) else "h"
+
+            if self._gesture_axis == "h":
+                max_x = max(0.0, float((len(self.cards) - 1) * self._step()))
+                raw = self._start_scroll_x - dx
+                # Gentle rubber-band overscroll at ends
+                if raw < 0:
+                    raw *= 0.35
+                elif raw > max_x:
+                    raw = max_x + (raw - max_x) * 0.35
+                self.scroll_x = raw
+                self._layout_cards()
+            elif self._gesture_axis == "v":
+                self.lift_y = min(0.0, float(dy))
+                self._layout_cards()
+            ev.accept()
+            return
+        super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        if self._press_pos is not None and self.cards:
+            cur = ev.position().toPoint()
+            dx = cur.x() - self._press_pos.x()
+            dy = cur.y() - self._press_pos.y()
+            axis = self._gesture_axis
+            self._press_pos = None
+            self._gesture_axis = None
+
+            if axis == "v":
+                if dy < -90:
+                    card = self.cards[self.current_index]
+                    self.on_close_confirm(card.win_info, self._spring_y_back)
+                else:
+                    self._spring_y_back()
+            elif axis == "h":
+                step = self._step()
+                # Fast swipe advances even if dragged less than 50%
+                if dx < -55 and self.current_index < len(self.cards) - 1:
+                    self._snap_to(self.current_index + 1)
+                elif dx > 55 and self.current_index > 0:
+                    self._snap_to(self.current_index - 1)
+                else:
+                    nearest = int(round(self.scroll_x / max(1, step)))
+                    self._snap_to(nearest)
+            else:
+                # 1-finger tap: check if user tapped left/right sliver or center card
+                center_left = (self.width() - self._card_w) / 2.0
+                center_right = center_left + self._card_w
+                if cur.x() < center_left and self.current_index > 0:
+                    self._snap_to(self.current_index - 1)
+                elif cur.x() > center_right and self.current_index < len(self.cards) - 1:
+                    self._snap_to(self.current_index + 1)
+                else:
+                    self.on_activate(self.cards[self.current_index].wid)
+            ev.accept()
+            return
+        super().mouseReleaseEvent(ev)
+
+
+class RecentsOverlay(QWidget):
+    def __init__(self, shell):
+        super().__init__()
+        self.shell = shell
+        self.setWindowTitle("AndroidRecents")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        # Sleek Header with prominent Desktop Mode switch button
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(6, 0, 6, 0)
+        title = QLabel("Recent Apps")
+        title.setObjectName("OverlayTitle")
+        hdr.addWidget(title)
+        hdr.addStretch()
+
+        btn_desk = QPushButton("🖥 Desktop Mode")
+        btn_desk.setObjectName("DesktopSwitchBtn")
+        btn_desk.setMinimumHeight(42)
+        btn_desk.clicked.connect(self.shell.switch_to_desktop_mode)
+        hdr.addWidget(btn_desk)
+        lay.addLayout(hdr)
+
+        # True 1-finger Android Recents Carousel
+        self.carousel = AndroidRecentsCarousel(self._activate, self._confirm_close_win)
+        lay.addWidget(self.carousel, 1)
+
+        # Sleek inline close-confirmation banner (hidden until swipe-up!)
+        self.confirm_bar = QFrame()
+        self.confirm_bar.setObjectName("ConfirmBar")
+        c_lay = QHBoxLayout(self.confirm_bar)
+        c_lay.setContentsMargins(14, 10, 14, 10)
+        c_lay.setSpacing(10)
+        self.confirm_lbl = QLabel("Close this app?")
+        self.confirm_lbl.setObjectName("ConfirmLbl")
+        self.btn_confirm_cancel = QPushButton("Cancel")
+        self.btn_confirm_cancel.setObjectName("ModePill")
+        self.btn_confirm_cancel.setMinimumHeight(42)
+        self.btn_confirm_yes = QPushButton("Close App")
+        self.btn_confirm_yes.setObjectName("DangerPill")
+        self.btn_confirm_yes.setMinimumHeight(42)
+        c_lay.addWidget(self.confirm_lbl, 1)
+        c_lay.addWidget(self.btn_confirm_cancel)
+        c_lay.addWidget(self.btn_confirm_yes)
+        self.confirm_bar.hide()
+        lay.addWidget(self.confirm_bar)
+
+        self._pending_close_wid: Optional[str] = None
+        self._pending_cancel_cb = None
+        self.btn_confirm_cancel.clicked.connect(self._cancel_close)
+        self.btn_confirm_yes.clicked.connect(self._execute_close)
+
+        # Multitasking action row for the centered card: Split-Screen & Floating Pop-Up!
+        mt_row = QHBoxLayout()
+        mt_row.setSpacing(10)
+        self.btn_split = QPushButton("⊞ Split Screen")
+        self.btn_split.setObjectName("ModePill")
+        self.btn_split.setMinimumHeight(44)
+        self.btn_split.clicked.connect(self._start_split_for_current)
+
+        self.btn_float = QPushButton("⧉ Floating App")
+        self.btn_float.setObjectName("ModePill")
+        self.btn_float.setMinimumHeight(44)
+        self.btn_float.clicked.connect(self._start_float_for_current)
+
+        mt_row.addWidget(self.btn_split, 1)
+        mt_row.addWidget(self.btn_float, 1)
+        lay.addLayout(mt_row)
+
+        # Split-pick banner (shown while picking the 2nd app for Split Screen)
+        self.split_pick_bar = QFrame()
+        self.split_pick_bar.setObjectName("ConfirmBar")
+        sp_lay = QHBoxLayout(self.split_pick_bar)
+        sp_lay.setContentsMargins(12, 8, 12, 8)
+        self.split_pick_lbl = QLabel("Tap a 2nd app card to pair in Split Screen")
+        self.split_pick_lbl.setObjectName("ConfirmLbl")
+        btn_sp_cancel = QPushButton("Cancel")
+        btn_sp_cancel.setObjectName("ModePill")
+        btn_sp_cancel.setMinimumHeight(36)
+        btn_sp_cancel.clicked.connect(self._cancel_split_pick)
+        sp_lay.addWidget(self.split_pick_lbl, 1)
+        sp_lay.addWidget(btn_sp_cancel)
+        self.split_pick_bar.hide()
+        lay.addWidget(self.split_pick_bar)
+        self._split_first_wid: Optional[str] = None
+
+        # Bottom action row
+        bot = QHBoxLayout()
+        bot.setSpacing(10)
+        btn_clear = QPushButton("Clear All")
+        btn_clear.setObjectName("DangerPill")
+        btn_clear.setMinimumHeight(44)
+        btn_clear.clicked.connect(self._clear_all)
+
+        btn_settings = QPushButton("⚙ Touch Settings")
+        btn_settings.setObjectName("ModePill")
+        btn_settings.setMinimumHeight(44)
+        btn_settings.clicked.connect(self._open_settings)
+
+        bot.addWidget(btn_clear, 1)
+        bot.addWidget(btn_settings, 1)
+        lay.addLayout(bot)
+
+    def _current_card_info(self) -> Optional[Dict[str, str]]:
+        if not self.carousel.cards:
+            return None
+        idx = max(0, min(self.carousel.current_index, len(self.carousel.cards) - 1))
+        return self.carousel.cards[idx].win_info
+
+    def _start_split_for_current(self):
+        info = self._current_card_info()
+        if not info:
+            return
+        if len(self.carousel.cards) < 2:
+            self.split_pick_lbl.setText("Open a 2nd app first to use Split Screen")
+            self.split_pick_bar.show()
+            return
+        self._split_first_wid = info["id"]
+        self.split_pick_lbl.setText(f"Split with “{info['title'][:18]}” → swipe & tap 2nd app")
+        self.split_pick_bar.show()
+
+    def _cancel_split_pick(self):
+        self._split_first_wid = None
+        self.split_pick_bar.hide()
+
+    def _start_float_for_current(self):
+        info = self._current_card_info()
+        if not info:
+            return
+        self.hide()
+        self.shell.add_floating_app(info)
+
+    def _open_settings(self):
+        self.hide()
+        launch_command(str(Path.home() / ".local/bin/touch-settings"))
+
+    def _grab_preview(self, wid_hex: str, app_class: str = "") -> Optional[QPixmap]:
+        # 1. Live in-memory snapshot taken while that app was active/unobstructed
+        norm = hex(int(wid_hex, 16)) if wid_hex.startswith("0x") else wid_hex
+        cached = self.shell.preview_cache.get(norm)
+        if cached and not cached.isNull():
+            return cached
+        # 2. If this window is currently active, capture live
+        if norm == self.shell.last_active_wid:
+            pm = capture_window_pixmap(norm)
+            if pm:
+                self.shell.preview_cache[norm] = pm
+                return pm
+        # 3. Persistent disk preview cache (~/.cache/touch-desktop/previews/<app>.png) across restarts/days!
+        if app_class:
+            dp = _preview_disk_path(app_class)
+            if dp.is_file():
+                pm = QPixmap(str(dp))
+                if not pm.isNull():
+                    return pm
+        return None
+
+    def _populate(self):
+        self.confirm_bar.hide()
+        self.split_pick_bar.hide()
+        self._split_first_wid = None
+        self._pending_close_wid = None
+        wins = get_open_windows()
+        # Append bridged Android Recent Apps right alongside Linux X11 windows!
+        for ar in android_bridge.get_android_recents():
+            wins.append({
+                "id": f"android:{ar['package']}",
+                "title": f"{ar['name']} (Android)",
+                "class": ar["package"],
+                "android_activity": ar.get("activity", ""),
+                "android_name": ar["name"],
+            })
+        self.carousel.set_windows(wins, self._grab_preview)
+
+    def _confirm_close_win(self, win_info: Dict[str, str], on_cancel_cb):
+        self._pending_close_wid = win_info["id"]
+        self._pending_cancel_cb = on_cancel_cb
+        name = win_info["title"]
+        if len(name) > 26:
+            name = name[:25] + "…"
+        self.confirm_lbl.setText(f"Close “{name}”?")
+        self.confirm_bar.show()
+
+    def _cancel_close(self):
+        self.confirm_bar.hide()
+        self._pending_close_wid = None
+        if self._pending_cancel_cb:
+            self._pending_cancel_cb()
+            self._pending_cancel_cb = None
+
+    def _execute_close(self):
+        wid = self._pending_close_wid
+        self.confirm_bar.hide()
+        self._pending_close_wid = None
+        self._pending_cancel_cb = None
+        if wid:
+            self._close_win(wid)
+
+    def _activate(self, wid: str):
+        if wid.startswith("android:"):
+            pkg = wid.split(":", 1)[1]
+            self.hide()
+            android_bridge.launch_android_app(pkg, pkg)
+            return
+        if self._split_first_wid:
+            first = self._split_first_wid
+            if wid != first:
+                self._cancel_split_pick()
+                self.hide()
+                self.shell.enter_split_screen(first, wid)
+                return
+            self._cancel_split_pick()
+        self.hide()
+        if not self.shell.is_freeform_spaces() and wid not in self.shell.floating_bubbles:
+            if self.shell.split_pair and wid not in self.shell.split_pair:
+                self.shell.exit_split_screen()
+            if not self.shell.split_pair:
+                x11_maximize_window(wid)
+        x11_activate_window(wid)
+
+    def _close_win(self, wid: str):
+        env = dict(os.environ)
+        env.setdefault("DISPLAY", ":0.0")
+        subprocess.run([XDOTOOL, "windowclose", wid], env=env, capture_output=True, timeout=2)
+        QTimer.singleShot(250, self._populate)
+
+    def _clear_all(self):
+        env = dict(os.environ)
+        env.setdefault("DISPLAY", ":0.0")
+        for w in get_open_windows():
+            if "hyperbolic" in w["title"].lower() or "hyperbolic" in w["class"].lower():
+                continue
+            subprocess.run([XDOTOOL, "windowclose", w["id"]], env=env, capture_output=True, timeout=1.5)
+        QTimer.singleShot(300, self._populate)
+
+    def refresh_and_show(self, x: int, y: int, w: int, h: int):
+        self._populate()
+        self.setGeometry(x, y, w, h)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+
+class UniversalLongPressWatcher(QThread):
+    """Detects a stationary Android-timing (520ms) long-press anywhere on X11 to open [Copy | Paste | Cut | Select All]."""
+
+    long_pressed = pyqtSignal(int, int)
+
+    def __init__(self, screen_h_fn, nav_h: int):
+        super().__init__()
+        self.screen_h_fn = screen_h_fn
+        self.nav_h = nav_h
+        self._running = True
+
+    def run(self):
+        import ctypes, math, time as _t
+        os.environ.setdefault("DISPLAY", ":0.0")
+        try:
+            x11 = ctypes.CDLL("libX11.so.6")
+        except Exception:
+            return
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x11.XQueryPointer.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_uint),
+        ]
+        dpy = x11.XOpenDisplay(None)
+        if not dpy:
+            return
+        root = x11.XDefaultRootWindow(dpy)
+        r_ret, c_ret = ctypes.c_ulong(), ctypes.c_ulong()
+        rx, ry, wx, wy = ctypes.c_int(), ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+        mask = ctypes.c_uint()
+
+        down_ts = 0.0
+        down_x, down_y = 0, 0
+        fired = False
+        was_down = False
+
+        while self._running:
+            x11.XQueryPointer(dpy, root, ctypes.byref(r_ret), ctypes.byref(c_ret),
+                              ctypes.byref(rx), ctypes.byref(ry), ctypes.byref(wx), ctypes.byref(wy),
+                              ctypes.byref(mask))
+            down = bool(mask.value & (1 << 8))
+            now = _t.monotonic()
+            if down and not was_down:
+                down_ts = now
+                down_x, down_y = rx.value, ry.value
+                fired = False
+            elif down and was_down and not fired:
+                if math.hypot(rx.value - down_x, ry.value - down_y) > 14:
+                    fired = True  # It's a drag/scroll, not a long-press
+                elif (now - down_ts) >= 0.52:
+                    sh = self.screen_h_fn()
+                    if 40 < down_y < (sh - self.nav_h - 10):
+                        fired = True
+                        self.long_pressed.emit(down_x, down_y)
+            was_down = down
+            _t.sleep(0.04)
+
+
+class AndroidContextPill(QWidget):
+    """Universal Android-style floating [Copy | Paste | Cut | Select All] pill that works in ANY Linux app."""
+
+    def __init__(self, shell):
+        super().__init__()
+        self.shell = shell
+        self.setWindowTitle("AndroidContextPill")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setStyleSheet("""
+            QWidget {
+                background-color: #1A2336;
+                border: 1px solid #4C9AFF;
+                border-radius: 14px;
+            }
+            QPushButton {
+                background: transparent;
+                color: #F4F7FC;
+                border: none;
+                border-radius: 9px;
+                padding: 9px 12px;
+                font-size: 13px;
+                font-weight: 700;
+            }
+            QPushButton:pressed {
+                background-color: #4C9AFF;
+                color: #0B1018;
+            }
+        """)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(6, 4, 6, 4)
+        lay.setSpacing(4)
+        for label, combo in [
+            ("Copy", "ctrl+c"),
+            ("Paste", "ctrl+v"),
+            ("Cut", "ctrl+x"),
+            ("Select All", "ctrl+a"),
+            ("✕", None),
+        ]:
+            b = QPushButton(label)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.clicked.connect(lambda checked=False, c=combo: self._run(c))
+            lay.addWidget(b)
+        self._auto_hide = QTimer(self)
+        self._auto_hide.setSingleShot(True)
+        self._auto_hide.setInterval(5500)
+        self._auto_hide.timeout.connect(self.hide)
+
+    def _run(self, combo: Optional[str]):
+        self.hide()
+        if combo:
+            env = dict(os.environ)
+            env.setdefault("DISPLAY", ":0.0")
+            subprocess.Popen([XDOTOOL, "key", "--clearmodifiers", combo], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def popup_at(self, gx: int, gy: int):
+        self.adjustSize()
+        sw, sh = self.shell._screen_rect()
+        x = max(8, min(sw - self.width() - 8, gx - self.width() // 2))
+        y = max(self.shell.topbar_height + 8, gy - self.height() - 26)
+        self.move(x, y)
+        self.show()
+        self.raise_()
+        self._auto_hide.start()
+
+
+class AndroidShell(QWidget):
+    """Persistent Bottom 3-Button Android Navigation Bar."""
+
+    def __init__(self):
+        super().__init__()
+        self.cfg = engine.load_config()
+        self.nav_height = max(48, min(64, int(self.cfg.get("dock_size", 54))))
+        self.topbar_height = int(self.cfg.get("topbar_size", 36))
+
+        self.setWindowTitle("AndroidNavBar")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+
+        self.home_overlay = HomeOverlay(self)
+        self.recents_overlay = RecentsOverlay(self)
+        self.context_pill = AndroidContextPill(self)
+        self.edge_sensor = EdgeSwipeRevealStrip(self._reveal_immersive_nav)
+        self.immersive_fullscreen = False
+        self._immersive_revealed = False
+        self._immersive_hide_timer = QTimer(self)
+        self._immersive_hide_timer.setSingleShot(True)
+        self._immersive_hide_timer.setInterval(4500)
+        self._immersive_hide_timer.timeout.connect(self._rehide_immersive_nav)
+        self.lp_watcher = UniversalLongPressWatcher(lambda: self._screen_rect()[1], self.nav_height)
+        self.lp_watcher.long_pressed.connect(self._on_universal_long_press)
+        self.lp_watcher.start()
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(16, 4, 16, 4)
+        lay.setSpacing(12)
+
+        # Left: Recents (▢)
+        self.btn_recents = QPushButton("▢")
+        self.btn_recents.setObjectName("NavBtn")
+        self.btn_recents.setMinimumHeight(44)
+        self.btn_recents.setToolTip("Recent Apps & Desktop Mode")
+        self.btn_recents.clicked.connect(self.toggle_recents)
+
+        # Middle: Home (○)
+        self.btn_home = QPushButton("○")
+        self.btn_home.setObjectName("NavBtnHome")
+        self.btn_home.setMinimumHeight(44)
+        self.btn_home.setToolTip("Android Home Launcher")
+        self.btn_home.clicked.connect(self.toggle_home)
+
+        # Right: Back (◁)
+        self.btn_back = QPushButton("◁")
+        self.btn_back.setObjectName("NavBtn")
+        self.btn_back.setMinimumHeight(44)
+        self.btn_back.setToolTip("Back")
+        self.btn_back.clicked.connect(self.do_back)
+
+        # Far-right compact Keyboard Toggle (⌨)
+        self.btn_kbd = QPushButton("⌨")
+        self.btn_kbd.setObjectName("NavBtn")
+        self.btn_kbd.setFixedSize(48, 44)
+        self.btn_kbd.setToolTip("Toggle Touch Keyboard")
+        self.btn_kbd.clicked.connect(self.toggle_keyboard)
+
+        lay.addWidget(self.btn_recents, 1)
+        lay.addWidget(self.btn_home, 1)
+        lay.addWidget(self.btn_back, 1)
+        lay.addWidget(self.btn_kbd, 0)
+
+        self._last_screen_size: Tuple[int, int] = (0, 0)
+        self.preview_cache: Dict[str, QPixmap] = {}
+        self._last_disk_save: Dict[str, float] = {}
+        self._enforced_fullscreen_state: Dict[str, Tuple[int, int]] = {}
+        self.last_active_wid: Optional[str] = None
+        self.split_pair: Optional[Tuple[str, str]] = None
+        self.split_ratio: float = 0.5
+        self._last_split_apply: float = 0.0
+        self.split_divider = SplitDividerBar(self)
+        self.floating_bubbles: Dict[str, FloatingAppBubble] = {}
+        self._apply_styles()
+        self._reposition()
+
+        # Watch for screen resize/rotation/IME height change (fast 300ms + live geometryChanged signal)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._reposition)
+        self.timer.start(300)
+        scr = QApplication.primaryScreen()
+        if scr is not None:
+            scr.geometryChanged.connect(lambda _g: self._reposition())
+
+        # Watch for active main windows (fast 500ms) to enforce fullscreen on main app windows only
+        self._last_snap_ts: float = 0.0
+        self.snap_timer = QTimer(self)
+        self.snap_timer.timeout.connect(self._snapshot_active_window)
+        self.snap_timer.start(500)
+
+    def is_freeform_spaces(self) -> bool:
+        try:
+            cfg = engine.load_config()
+            return bool(cfg.get("freeform_spaces", False))
+        except Exception:
+            return False
+
+    def _snapshot_active_window(self):
+        if self.home_overlay.isVisible() or self.recents_overlay.isVisible():
+            return
+        wid = get_active_window_hex()
+        if not wid:
+            return
+        # Inspect window type, state, and WM_TRANSIENT_FOR so we NEVER force in-app popups/dialogs fullscreen
+        try:
+            env = dict(os.environ)
+            env.setdefault("DISPLAY", ":0.0")
+            props = subprocess.check_output(
+                ["xprop", "-id", wid, "WM_CLASS", "_NET_WM_WINDOW_TYPE", "_NET_WM_STATE", "WM_TRANSIENT_FOR"],
+                env=env,
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=1.0,
+            ).lower()
+            skip_types = (
+                "_net_wm_window_type_dock",
+                "_net_wm_window_type_desktop",
+                "_net_wm_window_type_dialog",
+                "_net_wm_window_type_utility",
+                "_net_wm_window_type_menu",
+                "_net_wm_window_type_popup_menu",
+                "_net_wm_window_type_dropdown_menu",
+                "_net_wm_window_type_tooltip",
+                "_net_wm_window_type_notification",
+                "_net_wm_window_type_splash",
+            )
+            if any(t in props for t in skip_types):
+                return
+            if any(k in props for k in ("xfce4-panel", "xfdesktop", "android_shell.py", "touch_keyboard.py")):
+                return
+            # WM_TRANSIENT_FOR means this is a child popup/modal belonging to a parent app -> leave its size alone!
+            is_transient = "wm_transient_for(window)" in props
+            is_app_fullscreen = "_net_wm_state_fullscreen" in props
+        except Exception:
+            return
+
+        # Immersive fullscreen video/app support: auto-hide NavBar when an app enters true fullscreen!
+        if is_app_fullscreen:
+            self._enter_immersive_mode()
+        elif self.immersive_fullscreen:
+            self._exit_immersive_mode()
+
+        # Enforce Per-App Fullscreen ONLY ONCE per (wid, sw, sh) -> ZERO FLICKERING!
+        norm_wid = hex(int(wid, 16))
+        sw, sh = self._screen_rect()
+        if (
+            not is_transient
+            and not is_app_fullscreen
+            and not self.is_freeform_spaces()
+            and norm_wid not in self.floating_bubbles
+            and (not self.split_pair or norm_wid not in self.split_pair)
+        ):
+            if self._enforced_fullscreen_state.get(norm_wid) != (sw, sh):
+                if "_net_wm_state_maximized_vert" not in props or "_net_wm_state_maximized_horz" not in props:
+                    x11_maximize_window(norm_wid)
+                self._enforced_fullscreen_state[norm_wid] = (sw, sh)
+
+        # Snapshot preview at most once every 1.4s so we keep CPU super light
+        import time as _t
+        now = _t.monotonic()
+        if now - self._last_snap_ts < 1.4 or is_transient:
+            return
+        self._last_snap_ts = now
+        self.last_active_wid = norm_wid
+        pm = capture_window_pixmap(norm_wid)
+        if pm:
+            self.preview_cache[norm_wid] = pm
+            # Persist to ~/.cache/touch-desktop/previews/<app_class>.png (throttled to once every 4s per app)
+            cls_m = re.search(r'wm_class\(string\)\s*=\s*"([^"]*)"(?:,\s*"([^"]*)")?', props)
+            app_cls = (cls_m.group(2) or cls_m.group(1) or "").strip() if cls_m else ""
+            if app_cls:
+                import time as _t
+                now = _t.monotonic()
+                if now - self._last_disk_save.get(app_cls, 0.0) >= 4.0:
+                    self._last_disk_save[app_cls] = now
+                    try:
+                        pm.save(str(_preview_disk_path(app_cls)), "PNG")
+                    except Exception:
+                        pass
+
+    # --- Android Split-Screen Multi-View ---
+    def enter_split_screen(self, wid_a: str, wid_b: str):
+        self.split_pair = (wid_a, wid_b)
+        self.split_ratio = 0.5
+        self._apply_split_layout()
+        self.split_divider.show()
+        self.split_divider.raise_()
+
+    def exit_split_screen(self):
+        pair = self.split_pair
+        self.split_pair = None
+        self.split_divider.hide()
+        if pair and not self.is_freeform_spaces():
+            x11_maximize_window(pair[0])
+            x11_activate_window(pair[0])
+
+    def update_split_position(self, gx: int, gy: int, live: bool = False):
+        if not self.split_pair:
+            return
+        import time as _t
+        now = _t.monotonic()
+        if live and (now - self._last_split_apply) < 0.055:
+            return
+        self._last_split_apply = now
+        sw, sh = self._screen_rect()
+        if sw > sh:
+            # Landscape: drag Left/Right along X axis
+            ratio = gx / float(max(240, sw))
+        else:
+            # Portrait: drag Up/Down along Y axis
+            top_y = self.topbar_height
+            usable_h = max(200, sh - self.topbar_height - self.nav_height)
+            ratio = (gy - top_y) / float(usable_h)
+        self.split_ratio = max(0.22, min(0.78, ratio))
+        self._apply_split_layout()
+
+    def compute_split_rects(self, sw: int, sh: int) -> Tuple[bool, Tuple[int, int, int, int], Tuple[int, int, int, int], Tuple[int, int, int, int]]:
+        """Compute (is_landscape, rect_a, rect_divider, rect_b) for any screen dimensions."""
+        top_y = self.topbar_height
+        usable_h = max(240, sh - self.topbar_height - self.nav_height)
+        bar_t = self.split_divider.bar_thickness
+        is_landscape = sw > sh
+
+        if is_landscape:
+            split_x = int(sw * self.split_ratio) - (bar_t // 2)
+            split_x = max(160, min(sw - 160 - bar_t, split_x))
+            w_left = max(160, split_x)
+            x_right = split_x + bar_t
+            w_right = max(160, sw - x_right)
+            return True, (0, top_y, w_left, usable_h), (split_x, top_y, bar_t, usable_h), (x_right, top_y, w_right, usable_h)
+        else:
+            split_y = top_y + int(usable_h * self.split_ratio) - (bar_t // 2)
+            split_y = max(top_y + 120, min(top_y + usable_h - 120 - bar_t, split_y))
+            h_top = max(120, split_y - top_y)
+            y_bot = split_y + bar_t
+            h_bot = max(120, (top_y + usable_h) - y_bot)
+            return False, (0, top_y, sw, h_top), (0, split_y, sw, bar_t), (0, y_bot, sw, h_bot)
+
+    def _apply_split_layout(self):
+        if not self.split_pair:
+            return
+        wid_a, wid_b = self.split_pair
+        sw, sh = self._screen_rect()
+        is_land, rect_a, rect_div, rect_b = self.compute_split_rects(sw, sh)
+        self.split_divider.set_orientation(is_land)
+        x11_set_window_bounds(wid_a, *rect_a, above=False)
+        x11_set_window_bounds(wid_b, *rect_b, above=False)
+        x11_activate_window(wid_a)
+        x11_activate_window(wid_b)
+        self.split_divider.setGeometry(*rect_div)
+        self.split_divider.raise_()
+
+    # --- Android Floating Pop-Up Window + Draggable Bubble ---
+    def position_floating_window(self, wid_hex: str) -> Tuple[int, int, int, int]:
+        sw, sh = self._screen_rect()
+        fw = max(300, int(sw * 0.80))
+        fh = max(300, int((sh - self.topbar_height - self.nav_height) * 0.52))
+        fx = (sw - fw) // 2
+        fy = self.topbar_height + 56
+        x11_set_window_bounds(wid_hex, fx, fy, fw, fh, above=True)
+        return fx, fy, fw, fh
+
+    def add_floating_app(self, win_info: Dict[str, str]):
+        wid = hex(int(win_info["id"], 16))
+        if wid in self.floating_bubbles:
+            bubble = self.floating_bubbles[wid]
+            if bubble.is_minimized:
+                bubble.toggle_popup()
+            return
+        fx, fy, fw, fh = self.position_floating_window(wid)
+        x11_activate_window(wid)
+        bubble = FloatingAppBubble(self, {"id": wid, "title": win_info["title"], "class": win_info["class"]})
+        bubble.border.sync_to_rect(fx, fy, fw, fh)
+        bubble.border.show()
+        sw, sh = self._screen_rect()
+        offset = len(self.floating_bubbles) * 72
+        bubble.move(sw - bubble.width() - 8, self.topbar_height + 16 + offset)
+        bubble.show()
+        bubble.raise_()
+        self.floating_bubbles[wid] = bubble
+
+    def remove_floating_app(self, wid_hex: str):
+        wid = hex(int(wid_hex, 16))
+        bubble = self.floating_bubbles.pop(wid, None)
+        if bubble:
+            bubble.border.destroy()
+            bubble.hide()
+            bubble.deleteLater()
+        if not self.is_freeform_spaces():
+            x11_maximize_window(wid)
+        else:
+            x11_set_window_bounds(wid, 20, self.topbar_height + 20, 520, 680, above=False)
+        x11_activate_window(wid)
+
+    def _screen_rect(self) -> Tuple[int, int]:
+        scr = QApplication.primaryScreen()
+        if scr:
+            g = scr.geometry()
+            return g.width(), g.height()
+        return 600, 1291
+
+    def _reveal_immersive_nav(self):
+        """Temporarily reveal the Nav Bar when user swipes UP from bottom edge in fullscreen video."""
+        self._immersive_revealed = True
+        self.edge_sensor.hide()
+        sw, sh = self._screen_rect()
+        self.setGeometry(0, sh - self.nav_height, sw, self.nav_height)
+        self.show()
+        self.raise_()
+        self._immersive_hide_timer.start()
+
+    def _rehide_immersive_nav(self):
+        self._immersive_revealed = False
+        if self.immersive_fullscreen and not self.home_overlay.isVisible() and not self.recents_overlay.isVisible():
+            sw, sh = self._screen_rect()
+            self.hide()
+            set_dock_strut(int(self.winId()), 0, sw)
+            self.edge_sensor.setGeometry(0, sh - 16, sw, 16)
+            self.edge_sensor.show()
+            self.edge_sensor.raise_()
+
+    def _enter_immersive_mode(self):
+        if self.immersive_fullscreen:
+            return
+        self.immersive_fullscreen = True
+        self._immersive_revealed = False
+        sw, sh = self._screen_rect()
+        self.hide()
+        set_dock_strut(int(self.winId()), 0, sw)
+        self.edge_sensor.setGeometry(0, sh - 16, sw, 16)
+        self.edge_sensor.show()
+        self.edge_sensor.raise_()
+
+    def _exit_immersive_mode(self):
+        if not self.immersive_fullscreen:
+            return
+        self.immersive_fullscreen = False
+        self._immersive_revealed = False
+        self._immersive_hide_timer.stop()
+        self.edge_sensor.hide()
+        sw, sh = self._screen_rect()
+        self.setGeometry(0, sh - self.nav_height, sw, self.nav_height)
+        self.show()
+        self.raise_()
+        set_dock_strut(int(self.winId()), self.nav_height, sw)
+
+    def _reposition(self):
+        sw, sh = self._screen_rect()
+        target_y = sh - self.nav_height
+        size_changed = (sw, sh) != self._last_screen_size
+
+        # Check if TouchKeyboard just closed -> immediately re-fit active window so it doesn't stay squished!
+        kbd_closed_sig = Path("/tmp/touch-kbd-hidden")
+        kbd_just_closed = False
+        if kbd_closed_sig.exists():
+            try:
+                kbd_closed_sig.unlink()
+            except OSError:
+                pass
+            kbd_just_closed = True
+
+        if self.immersive_fullscreen and not self._immersive_revealed:
+            if size_changed:
+                self._last_screen_size = (sw, sh)
+                self.edge_sensor.setGeometry(0, sh - 16, sw, 16)
+                self.edge_sensor.raise_()
+            return
+
+        drifted = (self.y() != target_y) or (self.x() != 0) or (self.width() != sw)
+        if size_changed or drifted or kbd_just_closed:
+            self._last_screen_size = (sw, sh)
+            self.setGeometry(0, target_y, sw, self.nav_height)
+            self.show()
+            self.raise_()
+            if size_changed or kbd_just_closed:
+                set_dock_strut(int(self.winId()), self.nav_height, sw)
+                self._enforced_fullscreen_state.clear()
+                if self.split_pair:
+                    self._apply_split_layout()
+                elif not self.is_freeform_spaces():
+                    # Re-fit the active main window cleanly after rotation or keyboard close (zero squish!)
+                    awid = get_active_window_hex()
+                    if awid and awid not in self.floating_bubbles:
+                        x11_refit_maximized_window(awid)
+            if self.home_overlay.isVisible():
+                self.home_overlay.setGeometry(0, self.topbar_height, sw, sh - self.topbar_height - self.nav_height)
+            if self.recents_overlay.isVisible():
+                self.recents_overlay.setGeometry(0, self.topbar_height, sw, sh - self.topbar_height - self.nav_height)
+
+    def _on_universal_long_press(self, gx: int, gy: int):
+        if self.home_overlay.isVisible() or self.recents_overlay.isVisible():
+            return
+        self.context_pill.popup_at(gx, gy)
+
+    def toggle_keyboard(self):
+        try:
+            Path("/tmp/touch-kbd-toggle").write_text("1", encoding="utf-8")
+        except Exception:
+            pass
+
+    def toggle_recents(self):
+        if self.recents_overlay.isVisible():
+            self.recents_overlay.hide()
+            return
+        # Capture the currently active app cleanly BEFORE covering it with Recents!
+        self._snapshot_active_window()
+        self.home_overlay.hide()
+        sw, sh = self._screen_rect()
+        self.recents_overlay.refresh_and_show(0, self.topbar_height, sw, sh - self.topbar_height - self.nav_height)
+
+    def toggle_home(self):
+        if self.home_overlay.isVisible():
+            self.home_overlay.hide()
+            return
+        self.recents_overlay.hide()
+        sw, sh = self._screen_rect()
+        self.home_overlay.refresh_and_show(0, self.topbar_height, sw, sh - self.topbar_height - self.nav_height)
+
+    def do_back(self):
+        if self.recents_overlay.isVisible():
+            self.recents_overlay.hide()
+            return
+        if self.home_overlay.isVisible():
+            self.home_overlay.hide()
+            return
+
+        env = dict(os.environ)
+        env.setdefault("DISPLAY", ":0.0")
+        try:
+            wid = subprocess.check_output([XDOTOOL, "getactivewindow"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.5).strip()
+            props = subprocess.check_output(["xprop", "-id", wid, "WM_CLASS", "_NET_WM_WINDOW_TYPE"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.5).lower()
+            # Never blast Escape into Hyperbolic Harness main window (it can hide the active chat!)
+            if any(k in props for k in ("native_trainer_desktop", "pi-harness", "hyperbolic")) and "_net_wm_window_type_dialog" not in props:
+                return
+            if any(k in props for k in ("firefox", "chromium", "chrome", "thunar", "nautilus", "code")):
+                subprocess.run([XDOTOOL, "key", "--clearmodifiers", "Alt+Left"], env=env, capture_output=True, timeout=1.5)
+            else:
+                subprocess.run([XDOTOOL, "key", "--clearmodifiers", "Escape"], env=env, capture_output=True, timeout=1.5)
+        except Exception:
+            pass
+
+    def switch_to_desktop_mode(self):
+        self.home_overlay.hide()
+        self.recents_overlay.hide()
+        subprocess.Popen(
+            [str(Path.home() / ".local/bin/touch-mode"), "desktop"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        QTimer.singleShot(200, QApplication.quit)
+
+    def _apply_styles(self):
+        accent = self.cfg.get("accent_color", "#4C9AFF")
+        css = f"""
+        QWidget {{
+            background-color: #0D1017;
+            color: #F2F5FA;
+            font-family: "Noto Sans", "DejaVu Sans", sans-serif;
+        }}
+        QPushButton#NavBtn, QPushButton#NavBtnHome {{
+            background-color: transparent;
+            border: none;
+            border-radius: 14px;
+            color: #DCE3F0;
+            font-size: 22px;
+            font-weight: 700;
+        }}
+        QPushButton#NavBtnHome {{
+            font-size: 26px;
+        }}
+        QPushButton#NavBtn:pressed, QPushButton#NavBtnHome:pressed {{
+            background-color: rgba(76, 154, 255, 0.25);
+            color: #FFFFFF;
+        }}
+        QLineEdit {{
+            background-color: #191F2D;
+            border: 1px solid #2A344B;
+            border-radius: 22px;
+            padding: 8px 16px;
+            font-size: 14px;
+            color: #FFFFFF;
+        }}
+        QFrame#FavDock {{
+            background-color: #151A26;
+            border: 1px solid #252E42;
+            border-radius: 20px;
+        }}
+        QToolButton#AppTile {{
+            background-color: transparent;
+            border: none;
+            border-radius: 14px;
+            color: #E8EEF8;
+            font-size: 11px;
+            font-weight: 600;
+            padding: 6px 2px;
+        }}
+        QToolButton#AppTile:pressed {{
+            background-color: rgba(76, 154, 255, 0.22);
+        }}
+        QLabel#OverlayTitle {{
+            font-size: 20px;
+            font-weight: 700;
+            color: #FFFFFF;
+        }}
+        QLabel#EmptyLbl {{
+            font-size: 15px;
+            color: #8C97AD;
+            padding: 40px;
+        }}
+        QPushButton#DesktopSwitchBtn {{
+            background-color: {accent};
+            color: #0A0E16;
+            border: none;
+            border-radius: 12px;
+            padding: 8px 14px;
+            font-size: 13px;
+            font-weight: 700;
+        }}
+        QPushButton#ModePill {{
+            background-color: #1C2333;
+            border: 1px solid #2E3952;
+            border-radius: 12px;
+            padding: 8px 12px;
+            color: #E6EDF8;
+            font-size: 13px;
+            font-weight: 600;
+        }}
+        QPushButton#DangerPill {{
+            background-color: #3A1D24;
+            border: 1px solid #7C3340;
+            border-radius: 12px;
+            padding: 8px 12px;
+            color: #FFD6DC;
+            font-size: 13px;
+            font-weight: 700;
+        }}
+        QFrame#RecentCard {{
+            background-color: #161C29;
+            border: 1px solid #2A354E;
+            border-radius: 22px;
+        }}
+        QFrame#ConfirmBar {{
+            background-color: #1B2233;
+            border: 1px solid {accent};
+            border-radius: 16px;
+        }}
+        QLabel#ConfirmLbl {{
+            font-size: 14px;
+            font-weight: 700;
+            color: #FFFFFF;
+            background: transparent;
+        }}
+        QLabel#CardHdrTitle {{
+            font-size: 14px;
+            font-weight: 700;
+            color: #F2F5FA;
+            background: transparent;
+        }}
+        QLabel#PreviewBox {{
+            background-color: #0D111A;
+            border: 1px solid #232C40;
+            border-radius: 12px;
+            color: #8D99B0;
+            font-size: 13px;
+        }}
+        QLabel#CardHint {{
+            font-size: 11px;
+            color: #7D89A0;
+            background: transparent;
+        }}
+        QPushButton#RecentOpenBtn {{
+            background: transparent;
+            border: none;
+            text-align: left;
+            color: #F2F5FA;
+            font-size: 13px;
+            font-weight: 600;
+            padding: 4px 6px;
+        }}
+        QPushButton#RecentCloseBtn {{
+            background-color: #2A2029;
+            border: 1px solid #59333E;
+            border-radius: 12px;
+            color: #FF9EAA;
+            font-size: 16px;
+            font-weight: 700;
+        }}
+        QPushButton#RecentCloseBtn:pressed {{
+            background-color: #D6424E;
+            color: #FFFFFF;
+        }}
+        QScrollArea {{
+            background: transparent;
+        }}
+        QScrollBar:vertical {{
+            width: 12px;
+            background: #10141E;
+        }}
+        QScrollBar::handle:vertical {{
+            background: #2C364D;
+            border-radius: 6px;
+            min-height: 40px;
+        }}
+        """
+        self.setStyleSheet(css)
+        self.home_overlay.setStyleSheet(css)
+        self.recents_overlay.setStyleSheet(css)
+
+
+def main():
+    os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    shell = AndroidShell()
+    shell.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

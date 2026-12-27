@@ -1,0 +1,34 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Toggle between Single-App Phone Mode (1 fullscreen app per screen) and Combine Spaces (Freeform multi-window)
+CFG="$HOME/.config/touch-desktop/config.json"
+NOTIFY="/data/data/com.termux/files/usr/bin/notify-send"
+PY="$(command -v python3 2>/dev/null || echo /data/data/com.termux/files/usr/bin/python3)"
+
+NEXT=$("$PY" -c '
+import json, pathlib
+p = pathlib.Path("'"$CFG"'")
+d = json.loads(p.read_text()) if p.exists() else {}
+cur = bool(d.get("freeform_spaces", False))
+d["freeform_spaces"] = not cur
+p.parent.mkdir(parents=True, exist_ok=True)
+p.write_text(json.dumps(d, indent=2))
+print("freeform" if d["freeform_spaces"] else "single")
+' 2>/dev/null || echo "single")
+
+if [ "$NEXT" = "freeform" ]; then
+  LABEL="Combine Spaces: ON (Freeform Multi-Window)"
+  ICON="view-restore"
+else
+  LABEL="Single-App Mode (Full Screen Per App)"
+  ICON="view-fullscreen"
+fi
+
+DESK="$HOME/.config/xfce4/panel/launcher-9/touch-spaces-toggle.desktop"
+if [ -f "$DESK" ]; then
+  sed -i "s/^Icon=.*/Icon=$ICON/" "$DESK" 2>/dev/null || true
+fi
+
+if [ -x "$NOTIFY" ]; then
+  DISPLAY="${DISPLAY:-:0.0}" "$NOTIFY" -t 2000 -i "$ICON" "Window Spaces" "$LABEL" 2>/dev/null || true
+fi
+echo "$LABEL"

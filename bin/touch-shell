@@ -1,0 +1,11 @@
+#!/data/data/com.termux/files/usr/bin/bash
+set -e
+export DISPLAY="${DISPLAY:-:0.0}"
+if [ -x /usr/bin/python3 ] && /usr/bin/python3 -c "import PyQt6" 2>/dev/null; then
+  [ -f "$HOME/.config/touch-desktop/env.sh" ] && source "$HOME/.config/touch-desktop/env.sh"
+  export QT_QPA_PLATFORM=xcb
+  exec /usr/bin/python3 "$HOME/.local/share/touch-desktop/android_shell.py" "$@"
+fi
+if [ -x /data/data/com.termux/files/usr/bin/pdrun ]; then
+  exec /data/data/com.termux/files/usr/bin/pdrun sh -lc 'export QT_QPA_PLATFORM=xcb; exec /usr/bin/python3 "$HOME/.local/share/touch-desktop/android_shell.py" "$@"' _ "$@"
+fi

@@ -1,0 +1,10 @@
+#!/data/data/com.termux/files/usr/bin/bash
+set -e
+MODE="${1:-phone}"
+export DISPLAY="${DISPLAY:-:0.0}"
+if [ -x /usr/bin/python3 ] && /usr/bin/python3 -c "import PyQt6" 2>/dev/null; then
+  exec /usr/bin/python3 -c "import sys; from pathlib import Path; sys.path.insert(0, str(Path.home()/'.local/share/touch-desktop')); import engine; print(engine.set_ui_mode('$MODE'))"
+fi
+if [ -x /data/data/com.termux/files/usr/bin/pdrun ]; then
+  exec /data/data/com.termux/files/usr/bin/pdrun /usr/bin/python3 -c "import sys; from pathlib import Path; sys.path.insert(0, str(Path.home()/'.local/share/touch-desktop')); import engine; print(engine.set_ui_mode('$MODE'))"
+fi

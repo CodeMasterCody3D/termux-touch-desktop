@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""CLI helper for Touch Desktop: apply profile, switch preset, or rebuild panels."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path.home() / ".local/share/touch-desktop"))
+import engine  # noqa: E402
+
+
+def main():
+    cfg = engine.load_config()
+    args = sys.argv[1:]
+    rebuild = "--panels" in args
+    args = [a for a in args if a != "--panels"]
+
+    if args:
+        preset = args[0]
+        if preset in engine.PRESETS:
+            cfg = engine.apply_preset_to_config(cfg, preset)
+        else:
+            print(f"Unknown preset '{preset}'. Choose from: {', '.join(engine.PRESETS)}")
+            sys.exit(1)
+
+    for line in engine.apply_xfce_settings(cfg):
+        print(line)
+    if rebuild:
+        print(engine.setup_touch_panels(cfg))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Generate touch-optimized XFWM4 window themes (TouchDark / TouchLight) with scalable titlebars and big touch buttons."""
+
+import os
+from pathlib import Path
+from PIL import Image, ImageDraw
+
+
+def hex_to_rgb(h: str):
+    h = h.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def blend(c1, c2, t):
+    return tuple(int(c1[i] * (1 - t) + c2[i] * t) for i in range(3))
+
+
+def save_png(img: Image.Image, path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(path, "PNG")
+
+
+def make_solid(w: int, h: int, color, border_top=None, border_bottom=None, border_left=None, border_right=None):
+    img = Image.new("RGB", (w, h), color)
+    draw = ImageDraw.Draw(img)
+    if border_top is not None:
+        draw.line([(0, 0), (w - 1, 0)], fill=border_top)
+    if border_bottom is not None:
+        draw.line([(0, h - 1), (w - 1, h - 1)], fill=border_bottom)
+    if border_left is not None:
+        draw.line([(0, 0), (0, h - 1)], fill=border_left)
+    if border_right is not None:
+        draw.line([(w - 1, 0), (w - 1, h - 1)], fill=border_right)
+    return img
+
+
+def make_button(w: int, h: int, bg, fg, kind: str, pill_bg=None, border_top=None):
+    img = Image.new("RGB", (w, h), bg)
+    draw = ImageDraw.Draw(img)
+    if border_top is not None:
+        draw.line([(0, 0), (w - 1, 0)], fill=border_top)
+
+    cx, cy = w // 2, h // 2
+    r = max(10, min(w, h) // 2 - 6)
+    if pill_bg is not None:
+        draw.rounded_rectangle(
+            [cx - r, cy - r, cx + r, cy + r],
+            radius=max(6, r // 2),
+            fill=pill_bg,
+        )
+
+    s = max(5, int(min(w, h) * 0.17))
+    lw = max(2, int(min(w, h) * 0.055))
+
+    if kind == "close":
+        draw.line([(cx - s, cy - s), (cx + s, cy + s)], fill=fg, width=lw)
+        draw.line([(cx - s, cy + s), (cx + s, cy - s)], fill=fg, width=lw)
+    elif kind == "maximize":
+        draw.rectangle([cx - s, cy - s, cx + s, cy + s], outline=fg, width=lw)
+    elif kind == "toggled":
+        off = max(2, s // 3)
+        draw.rectangle([cx - s + off, cy - s, cx + s, cy + s - off], outline=fg, width=lw)
+        draw.rectangle([cx - s, cy - s + off, cx + s - off, cy + s], fill=pill_bg or bg, outline=fg, width=lw)
+    elif kind == "hide":
+        draw.line([(cx - s, cy + s // 3), (cx + s, cy + s // 3)], fill=fg, width=lw)
+    elif kind == "menu":
+        gap = max(4, s // 2 + 1)
+        for dy in (-gap, 0, gap):
+            draw.line([(cx - s, cy + dy), (cx + s, cy + dy)], fill=fg, width=lw)
+    elif kind == "shade":
+        draw.line([(cx - s, cy + s // 3), (cx, cy - s // 2)], fill=fg, width=lw)
+        draw.line([(cx, cy - s // 2), (cx + s, cy + s // 3)], fill=fg, width=lw)
+    elif kind == "stick":
+        rr = max(3, s // 2)
+        draw.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], outline=fg, width=lw)
+
+    return img
+
+
+def generate_xfwm4_theme(
+    theme_name: str = "TouchDark",
+    titlebar_height: int = 44,
+    dark: bool = True,
+    accent_hex: str = "#4C9AFF",
+    border_width: int = 4,
+):
+    titlebar_height = max(30, min(72, int(titlebar_height)))
+    btn_w = max(36, int(titlebar_height * 1.05))
+    bw = max(3, min(8, int(border_width)))
+    accent = hex_to_rgb(accent_hex)
+
+    if dark:
+        active_bg = (22, 26, 36)
+        inactive_bg = (16, 19, 27)
+        active_text = "#F2F5FA"
+        inactive_text = "#7D8799"
+        border_active = blend(active_bg, accent, 0.45)
+        border_inactive = (36, 42, 56)
+        btn_fg_active = (232, 237, 245)
+        btn_fg_inactive = (118, 128, 148)
+        btn_pill_active = (36, 42, 58)
+        btn_pill_prelight = (52, 62, 84)
+        btn_pill_pressed = accent
+        close_pill_active = (72, 34, 42)
+        close_pill_prelight = (214, 66, 78)
+        close_pill_pressed = (235, 82, 94)
+        close_fg = (255, 232, 234)
+        top_edge_active = blend(active_bg, accent, 0.35)
+        top_edge_inactive = (32, 37, 48)
+    else:
+        active_bg = (238, 241, 247)
+        inactive_bg = (226, 230, 238)
+        active_text = "#161B26"
+        inactive_text = "#6C7589"
+        border_active = blend(active_bg, accent, 0.45)
+        border_inactive = (196, 202, 214)
+        btn_fg_active = (28, 34, 46)
+        btn_fg_inactive = (112, 120, 136)
+        btn_pill_active = (220, 225, 235)
+        btn_pill_prelight = (202, 210, 224)
+        btn_pill_pressed = accent
+        close_pill_active = (242, 208, 212)
+        close_pill_prelight = (220, 68, 80)
+        close_pill_pressed = (195, 50, 62)
+        close_fg = (180, 35, 48)
+        top_edge_active = blend(active_bg, accent, 0.35)
+        top_edge_inactive = (204, 210, 222)
+
+    out_dir = Path.home() / ".themes" / theme_name / "xfwm4"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Remove old xpm files if any so PNGs are used cleanly
+    for old in out_dir.glob("*.xpm"):
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+    themerc = f"""# {theme_name} - Generated by Touch Desktop
+active_text_color={active_text}
+inactive_text_color={inactive_text}
+active_text_shadow_color=#000000
+inactive_text_shadow_color=#000000
+title_shadow_active=false
+title_shadow_inactive=false
+full_width_title=true
+title_horizontal_offset=8
+title_vertical_offset_active=0
+title_vertical_offset_inactive=0
+button_offset=4
+button_spacing=2
+maximized_offset=0
+shadow_delta_height=2
+shadow_delta_width=0
+shadow_delta_x=0
+shadow_delta_y=-6
+shadow_opacity=40
+show_app_icon=false
+"""
+    (out_dir / "themerc").write_text(themerc, encoding="utf-8")
+
+    # Title segments (1..5) and corners
+    for state, bg, top_edge, bdr in [
+        ("active", active_bg, top_edge_active, border_active),
+        ("inactive", inactive_bg, top_edge_inactive, border_inactive),
+    ]:
+        for i in range(1, 6):
+            save_png(make_solid(16, titlebar_height, bg, border_top=top_edge), out_dir / f"title-{i}-{state}.png")
+        save_png(make_solid(bw + 4, titlebar_height, bg, border_top=top_edge, border_left=bdr), out_dir / f"top-left-{state}.png")
+        save_png(make_solid(bw + 4, titlebar_height, bg, border_top=top_edge, border_right=bdr), out_dir / f"top-right-{state}.png")
+
+        # Borders
+        save_png(make_solid(bw, 16, bdr), out_dir / f"left-{state}.png")
+        save_png(make_solid(bw, 16, bdr), out_dir / f"right-{state}.png")
+        save_png(make_solid(16, bw, bdr), out_dir / f"bottom-{state}.png")
+        save_png(make_solid(bw + 6, bw + 6, bdr), out_dir / f"bottom-left-{state}.png")
+        save_png(make_solid(bw + 6, bw + 6, bdr), out_dir / f"bottom-right-{state}.png")
+
+    # Buttons
+    buttons = [
+        ("close", "close"),
+        ("maximize", "maximize"),
+        ("maximize-toggled", "toggled"),
+        ("hide", "hide"),
+        ("menu", "menu"),
+        ("shade", "shade"),
+        ("shade-toggled", "shade"),
+        ("stick", "stick"),
+        ("stick-toggled", "stick"),
+    ]
+    for name, kind in buttons:
+        is_close = (name == "close")
+        for state in ("active", "inactive", "prelight", "pressed"):
+            if state == "inactive":
+                bg = inactive_bg
+                top_e = top_edge_inactive
+                fg = btn_fg_inactive
+                pill = None
+            elif state == "active":
+                bg = active_bg
+                top_e = top_edge_active
+                fg = close_fg if is_close else btn_fg_active
+                pill = close_pill_active if is_close else btn_pill_active
+            elif state == "prelight":
+                bg = active_bg
+                top_e = top_edge_active
+                fg = (255, 255, 255) if is_close else btn_fg_active
+                pill = close_pill_prelight if is_close else btn_pill_prelight
+            else:  # pressed
+                bg = active_bg
+                top_e = top_edge_active
+                fg = (255, 255, 255)
+                pill = close_pill_pressed if is_close else btn_pill_pressed
+
+            img = make_button(btn_w, titlebar_height, bg, fg, kind, pill_bg=pill, border_top=top_e)
+            save_png(img, out_dir / f"{name}-{state}.png")
+
+    return str(out_dir)
+
+
+if __name__ == "__main__":
+    p = generate_xfwm4_theme("TouchDark", 44, True, "#4C9AFF")
+    print("Generated:", p)
