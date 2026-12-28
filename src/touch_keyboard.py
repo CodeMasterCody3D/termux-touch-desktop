@@ -340,10 +340,12 @@ def send_backspaces(count: int):
 class VoiceDictationWorker(QThread):
     """
     Continuous buffered Speech-to-Text via termux-speech-to-text.
-    Keeps listening across pauses and streams each phrase live until the user taps Rec to stop!
+    Emits `ready` once Termux:API's recognizer is warmed up so the user never loses their first words,
+    and restarts with zero artificial sleep gap between phrases.
     """
 
     phrase_ready = pyqtSignal(str)
+    ready = pyqtSignal()
     stopped = pyqtSignal()
 
     def __init__(self):
@@ -365,7 +367,8 @@ class VoiceDictationWorker(QThread):
             self.stopped.emit()
             return
         empty_streak = 0
-        while not self._stop_requested and empty_streak < 3:
+        first_round = True
+        while not self._stop_requested and empty_streak < 5:
             try:
                 self._proc = subprocess.Popen(
                     [stt],
@@ -373,6 +376,12 @@ class VoiceDictationWorker(QThread):
                     stderr=subprocess.DEVNULL,
                     text=True,
                 )
+                if first_round:
+                    first_round = False
+                    # Give Termux:API SpeechRecognizer ~650ms to bind mic before signaling Ready
+                    time.sleep(0.65)
+                    if not self._stop_requested and self._proc is not None and self._proc.poll() is None:
+                        self.ready.emit()
                 out, _ = self._proc.communicate(timeout=45)
                 self._proc = None
                 txt = (out or "").strip()
@@ -384,8 +393,6 @@ class VoiceDictationWorker(QThread):
             except Exception:
                 self._proc = None
                 empty_streak += 1
-            if not self._stop_requested:
-                time.sleep(0.15)
         self.stopped.emit()
 
 
@@ -1195,8 +1202,9 @@ class TouchKeyboard(QWidget):
             self.btn_mic.setText("Mic")
             return
         self.btn_mic.setChecked(True)
-        self.btn_mic.setText("Rec")
+        self.btn_mic.setText("...")
         self._voice_worker = VoiceDictationWorker()
+        self._voice_worker.ready.connect(lambda: self.btn_mic.setText("Rec") if self.btn_mic.isChecked() else None)
         self._voice_worker.phrase_ready.connect(self._on_voice_phrase)
         self._voice_worker.stopped.connect(self._on_voice_stopped)
         self._voice_worker.start()
