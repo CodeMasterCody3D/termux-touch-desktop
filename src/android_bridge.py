@@ -479,19 +479,12 @@ def launch_android_app(package: str, name: str = "", activity: str = "") -> bool
     am_bin = str(TERMUX_AM_BIN) if TERMUX_AM_BIN.exists() else "am"
     if act:
         comp = f"{package}/{act}" if "/" not in act else act
-        am_args = [
-            am_bin, "start", "--user", "0",
-            "-a", "android.intent.action.MAIN",
-            "-c", "android.intent.category.LAUNCHER",
-            "-f", "0x10200000",
-            "-n", comp,
-        ]
+        am_args = [am_bin, "start", "--user", "0", "-n", comp]
     else:
         am_args = [
             am_bin, "start", "--user", "0",
             "-a", "android.intent.action.MAIN",
             "-c", "android.intent.category.LAUNCHER",
-            "-f", "0x10200000",
             "-p", package,
         ]
 
@@ -499,7 +492,10 @@ def launch_android_app(package: str, name: str = "", activity: str = "") -> bool
     arun = _find_arun() if in_proot else None
     cmd = ([arun] + am_args) if arun else am_args
     try:
-        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        logf = open("/tmp/android-launch.log", "ab")
+        logf.write(f"\n--- {time.strftime('%H:%M:%S')} {cmd} ---\n".encode("utf-8", "ignore"))
+        logf.flush()
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=logf, stderr=logf, start_new_session=True)
         return True
     except Exception:
         return False
