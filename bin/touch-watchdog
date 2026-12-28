@@ -1,0 +1,138 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Touch Desktop Crash-Recovery Watchdog (touch-watchdog)
+# Monitors android_shell.py, touch_keyboard.py, and touch_scroll_shim.py.
+# On crash: retries up to 5 times, 3 seconds apart, then stops retrying that service
+# (never loops indefinitely!) and sends a one-time Termux notification if exhausted.
+
+export DISPLAY="${DISPLAY:-:0}"
+BIN_DIR="$HOME/.local/bin"
+CFG="$HOME/.config/touch-desktop/config.json"
+
+if [ -d "${TMPDIR:-}" ]; then
+  LOG_DIR="$TMPDIR"
+elif [ -d "/data/data/com.termux/files/usr/tmp" ]; then
+  LOG_DIR="/data/data/com.termux/files/usr/tmp"
+else
+  LOG_DIR="/tmp"
+fi
+
+PID_FILE="$LOG_DIR/touch-watchdog.pid"
+LOG_FILE="$LOG_DIR/touch-watchdog.log"
+PAUSE_FILE="$LOG_DIR/touch-watchdog-pause"
+
+# Single-instance guard
+if [ -f "$PID_FILE" ]; then
+  OLD_PID=$(cat "$PID_FILE" 2>/dev/null || true)
+  if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null && [ "$OLD_PID" != "$$" ]; then
+    exit 0
+  fi
+fi
+echo "$$" > "$PID_FILE"
+trap 'rm -f "$PID_FILE"' EXIT
+
+log() {
+  printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE"
+}
+
+notify_exhausted() {
+  local svc="$1"
+  if command -v termux-notification >/dev/null 2>&1; then
+    termux-notification --id "touch-wd-$svc" \
+      --title "Touch Desktop: $svc stopped" \
+      --content "Crash recovery failed after 5 retries (3s apart). Stopped retrying." \
+      >/dev/null 2>&1 || true
+  fi
+}
+
+MAX_RETRIES=5
+RETRY_INTERVAL=3
+HEALTHY_RESET_SEC=30
+
+# Consecutive retry counters, exhausted flags, and healthy-since timestamps
+TRIES_shell=0; EXHAUSTED_shell=0; HEALTHY_shell=0
+TRIES_kbd=0;   EXHAUSTED_kbd=0;   HEALTHY_kbd=0
+TRIES_shim=0;  EXHAUSTED_shim=0;  HEALTHY_shim=0
+
+check_service() {
+  local key="$1"
+  local pattern="$2"
+  local bin_path="$3"
+  local log_path="$4"
+  local enabled="$5"
+
+  local tries_var="TRIES_${key}"
+  local exh_var="EXHAUSTED_${key}"
+  local h_var="HEALTHY_${key}"
+
+  if [ "$enabled" != "true" ] || [ ! -x "$bin_path" ]; then
+    eval "$tries_var=0; $exh_var=0; $h_var=0"
+    return
+  fi
+
+  local now
+  now=$(date +%s)
+
+  if pgrep -f "$pattern" >/dev/null 2>&1; then
+    # Service is alive: if it stays alive >= 30s after recovery, reset retry counter
+    local cur_tries cur_h
+    eval "cur_tries=\$$tries_var; cur_h=\$$h_var"
+    if [ "$cur_tries" -gt 0 ]; then
+      if [ "$cur_h" -eq 0 ]; then
+        eval "$h_var=$now"
+      elif [ $((now - cur_h)) -ge "$HEALTHY_RESET_SEC" ]; then
+        log "$key recovered and stayed healthy ${HEALTHY_RESET_SEC}s -> reset retry counter"
+        eval "$tries_var=0; $exh_var=0; $h_var=0"
+      fi
+    fi
+    return
+  fi
+
+  # Service is NOT running!
+  eval "$h_var=0"
+  local cur_tries cur_exh
+  eval "cur_tries=\$$tries_var; cur_exh=\$$exh_var"
+
+  if [ "$cur_exh" -eq 1 ]; then
+    return
+  fi
+
+  if [ "$cur_tries" -ge "$MAX_RETRIES" ]; then
+    eval "$exh_var=1"
+    log "$key crashed and reached max retries ($MAX_RETRIES/$MAX_RETRIES) -> giving up cleanly"
+    notify_exhausted "$key"
+    return
+  fi
+
+  cur_tries=$((cur_tries + 1))
+  eval "$tries_var=$cur_tries"
+  log "$key not running -> recovery attempt $cur_tries/$MAX_RETRIES (3s interval)"
+  setsid "$bin_path" >"$log_path" 2>&1 </dev/null &
+}
+
+log "touch-watchdog started (PID $$, max_retries=$MAX_RETRIES, interval=${RETRY_INTERVAL}s)"
+
+while true; do
+  sleep "$RETRY_INTERVAL"
+
+  # Respect explicit pause file (e.g. during intentional upgrades)
+  [ -f "$PAUSE_FILE" ] && continue
+
+  # Stop watching if X11 server itself is gone (session ended)
+  if [ ! -S "$LOG_DIR/.X11-unix/X0" ] && ! pgrep -f "termux-x11|com.termux.x11|Xorg" >/dev/null 2>&1; then
+    continue
+  fi
+
+  UI_MODE="phone"
+  SCROLL_SHIM="true"
+  if [ -f "$CFG" ]; then
+    grep -q '"ui_mode"[[:space:]]*:[[:space:]]*"desktop"' "$CFG" 2>/dev/null && UI_MODE="desktop"
+    grep -q '"universal_scroll_shim"[[:space:]]*:[[:space:]]*false' "$CFG" 2>/dev/null && SCROLL_SHIM="false"
+  fi
+
+  SHELL_EN="false"
+  [ "$UI_MODE" = "phone" ] && SHELL_EN="true"
+
+  check_service "shell" "[a]ndroid_shell.py"    "$BIN_DIR/touch-shell"       "$LOG_DIR/touch-shell.log"       "$SHELL_EN"
+  check_service "kbd"   "[t]ouch_keyboard.py"   "$BIN_DIR/touch-keyboard"    "$LOG_DIR/touch-kbd.log"         "true"
+  check_service "shim"  "[t]ouch_scroll_shim.py" "$BIN_DIR/touch-scroll-shim" "$LOG_DIR/touch-scroll-shim.log" "$SCROLL_SHIM"
+done

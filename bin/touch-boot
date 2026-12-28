@@ -34,16 +34,21 @@ if [ "$UI_MODE" = "phone" ]; then
   fi
 fi
 
-# 4. Start Linux Touch Keyboard if keyboard_mode is "linux"
-if [ "$KBD_MODE" = "linux" ]; then
-  if ! pgrep -f "[t]ouch_keyboard.py" >/dev/null 2>&1; then
-    setsid "$BIN_DIR/touch-keyboard" >"$LOG_DIR/touch-kbd.log" 2>&1 </dev/null &
-  fi
+# 4. Start Touch Keyboard daemon (handles Linux Touch Keyboard AND Android Keyboard auto-open watcher)
+if ! pgrep -f "[t]ouch_keyboard.py" >/dev/null 2>&1; then
+  setsid "$BIN_DIR/touch-keyboard" >"$LOG_DIR/touch-kbd.log" 2>&1 </dev/null &
 fi
 
 # 5. Start Universal 1-Finger Scroll Shim (GTK/Browser/X11 apps) if enabled
 if [ "$SCROLL_SHIM" = "true" ] && [ -x "$BIN_DIR/touch-scroll-shim" ]; then
   if ! pgrep -f "[t]ouch_scroll_shim.py" >/dev/null 2>&1; then
     setsid "$BIN_DIR/touch-scroll-shim" >"$LOG_DIR/touch-scroll-shim.log" 2>&1 </dev/null &
+  fi
+fi
+
+# 6. Start Crash-Recovery Watchdog (max 5 retries, 3s apart; never loops indefinitely)
+if [ -x "$BIN_DIR/touch-watchdog" ]; then
+  if ! pgrep -f "[t]ouch-watchdog" >/dev/null 2>&1; then
+    setsid "$BIN_DIR/touch-watchdog" >"$LOG_DIR/touch-watchdog-boot.log" 2>&1 </dev/null &
   fi
 fi
