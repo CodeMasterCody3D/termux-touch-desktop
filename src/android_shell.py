@@ -2713,6 +2713,8 @@ class AndroidShell(QWidget):
 
         self._quitting = False
         self._last_screen_size: Tuple[int, int] = (0, 0)
+        self._full_height_by_w: Dict[int, int] = {}
+        self._android_kbd_active: bool = False
         self.preview_cache: Dict[str, QPixmap] = {}
         self._last_disk_save: Dict[str, float] = {}
         self._enforced_fullscreen_state: Dict[str, Tuple[int, int]] = {}
@@ -3086,6 +3088,28 @@ class AndroidShell(QWidget):
         self.nav_height = self._compute_nav_height(sw, sh)
         target_y = sh - self.nav_height
         size_changed = (sw, sh) != self._last_screen_size or forced_reload
+
+        # Track max full screen height per orientation width so we can detect when Android soft keyboard is open!
+        prev_full_h = self._full_height_by_w.get(sw, 0)
+        if sh > prev_full_h:
+            self._full_height_by_w[sw] = sh
+            prev_full_h = sh
+        android_kbd_up = (prev_full_h > 0 and sh < (prev_full_h - 140))
+
+        if android_kbd_up:
+            if not self._android_kbd_active or self.isVisible() or size_changed:
+                self._android_kbd_active = True
+                self._last_screen_size = (sw, sh)
+                self._publish_metrics(sw, sh)
+                self.hide()
+                set_dock_strut(int(self.winId()), 0, sw)
+                self.top_status_win.reposition()
+            return
+
+        if self._android_kbd_active:
+            # Android keyboard just dismissed -> immediately bring Linux Nav Bar back!
+            self._android_kbd_active = False
+            size_changed = True
 
         # Check if TouchKeyboard just closed -> immediately re-fit active window so it doesn't stay squished!
         kbd_closed_sig = Path("/tmp/touch-kbd-hidden")
