@@ -327,9 +327,9 @@ class KeyboardSettingsWindow(QMainWindow):
         self.chk_haptic = QCheckBox("Haptic / Taptic vibration on keypress")
         self.chk_haptic.setMinimumHeight(40)
         self.chk_haptic.toggled.connect(lambda v: self.cfg.__setitem__("haptic_enabled", v))
-        self.sl_haptic_ms = LabeledSlider(
-            "Vibration Strength", 10, 40, "ms",
-            lambda v: self.cfg.__setitem__("haptic_ms", v),
+        self.sl_haptic_ms = SliderRow(
+            "Vibration Strength", 10, 40, int(self.cfg.get("haptic_ms", 18)), " ms", step=2,
+            on_change=lambda v: self.cfg.__setitem__("haptic_ms", v),
         )
         for wdg in (self.chk_auto_open, self.chk_tap_out, self.chk_android_hide, self.chk_xtest, self.chk_haptic, self.sl_haptic_ms):
             l1.addWidget(wdg)

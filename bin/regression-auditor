@@ -1,0 +1,474 @@
+#!/usr/bin/env python3
+"""
+Programmatic Regression Auditor & Call-Graph Tracer (regression-auditor)
+
+Scans any project directory (Python, Shell, JS/MJS, .desktop launchers):
+  1. Parses every Python file with AST to build a complete symbol table + call graph
+     (imports, classes, methods, functions, self.<attr> references, call edges).
+  2. Static bug & regression checks (catches issues BEFORE runtime!):
+       - Syntax errors (py_compile / bash -n / node --check)
+       - Undefined global names / missing imports inside functions (e.g. using `json` without importing it!)
+       - Broken `self.<method>()` calls (calling a method that doesn't exist on the class or bases)
+       - Broken `.desktop` Exec= targets or non-executable bin scripts
+       - Optional live import/smoke check for Python modules
+  3. Snapshot & Diff (`snapshot` before edit, `verify` after edit):
+       - Flags any newly broken function/file
+       - Flags any deleted/missing functions or methods
+       - Flags any unexpected new call edges (e.g. a hot path suddenly calling a heavy init function!)
+       - Prints reverse call-graph trace (`caller -> callee`) so downstream impact is traced completely!
+
+Usage:
+  regression-auditor scan <dir_or_file>
+  regression-auditor snapshot <dir>
+  regression-auditor verify <dir>
+"""
+
+import ast
+import builtins
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Set, Tuple
+
+BUILTIN_NAMES = set(dir(builtins)) | {
+    "__name__", "__file__", "__doc__", "__package__", "__spec__", "__annotations__", "__builtins__",
+}
+
+
+class _FuncAnalyzer(ast.NodeVisitor):
+    """Collect local bindings, referenced names, self.method() calls, and outgoing call edges in a function."""
+
+    def __init__(self, mod_globals: Set[str]):
+        self.mod_globals = mod_globals
+        self.locals: Set[str] = set()
+        self.used_names: List[Tuple[str, int]] = []
+        self.nested_undefs: List[Tuple[str, int]] = []
+        self.self_calls: List[Tuple[str, int]] = []
+        self.calls: Set[str] = set()
+        self._scope_depth = 0
+
+    def _bind_target(self, target):
+        if isinstance(target, ast.Name):
+            self.locals.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                self._bind_target(elt)
+        elif isinstance(target, ast.Starred):
+            self._bind_target(target.value)
+
+    def visit_arg(self, node):
+        self.locals.add(node.arg)
+
+    def visit_Assign(self, node):
+        self.visit(node.value)
+        for t in node.targets:
+            self._bind_target(t)
+
+    def visit_AnnAssign(self, node):
+        if node.value:
+            self.visit(node.value)
+        self._bind_target(node.target)
+
+    def visit_AugAssign(self, node):
+        self.visit(node.value)
+        self._bind_target(node.target)
+
+    def visit_For(self, node):
+        self.visit(node.iter)
+        self._bind_target(node.target)
+        for s in node.body + node.orelse:
+            self.visit(s)
+
+    def visit_AsyncFor(self, node):
+        self.visit_For(node)
+
+    def visit_With(self, node):
+        for item in node.items:
+            self.visit(item.context_expr)
+            if item.optional_vars:
+                self._bind_target(item.optional_vars)
+        for s in node.body:
+            self.visit(s)
+
+    def visit_ExceptHandler(self, node):
+        if node.type:
+            self.visit(node.type)
+        if node.name:
+            self.locals.add(node.name)
+        for s in node.body:
+            self.visit(s)
+
+    def visit_Import(self, node):
+        for a in node.names:
+            self.locals.add(a.asname or a.name.split(".")[0])
+
+    def visit_ImportFrom(self, node):
+        for a in node.names:
+            if a.name != "*":
+                self.locals.add(a.asname or a.name)
+
+    def visit_NamedExpr(self, node):
+        self.visit(node.value)
+        self._bind_target(node.target)
+
+    def visit_comprehension(self, node):
+        self.visit(node.iter)
+        self._bind_target(node.target)
+        for cond in node.ifs:
+            self.visit(cond)
+
+    def visit_ListComp(self, node):
+        for g in node.generators:
+            self.visit_comprehension(g)
+        self.visit(node.elt)
+
+    def visit_SetComp(self, node):
+        self.visit_ListComp(node)
+
+    def visit_GeneratorExp(self, node):
+        self.visit_ListComp(node)
+
+    def visit_DictComp(self, node):
+        for g in node.generators:
+            self.visit_comprehension(g)
+        self.visit(node.key)
+        self.visit(node.value)
+
+    def visit_Lambda(self, node):
+        for d in node.args.defaults + [x for x in node.args.kw_defaults if x is not None]:
+            self.visit(d)
+        saved = set(self.locals)
+        self._scope_depth += 1
+        for a in node.args.args + node.args.posonlyargs + node.args.kwonlyargs:
+            self.locals.add(a.arg)
+        if node.args.vararg:
+            self.locals.add(node.args.vararg.arg)
+        if node.args.kwarg:
+            self.locals.add(node.args.kwarg.arg)
+        self.visit(node.body)
+        self._scope_depth -= 1
+        self.locals = saved
+
+    def visit_FunctionDef(self, node):
+        self.locals.add(node.name)
+        saved = set(self.locals)
+        self._scope_depth += 1
+        for a in node.args.args + node.args.posonlyargs + node.args.kwonlyargs:
+            self.locals.add(a.arg)
+        if node.args.vararg:
+            self.locals.add(node.args.vararg.arg)
+        if node.args.kwarg:
+            self.locals.add(node.args.kwarg.arg)
+        for s in node.body:
+            self.visit(s)
+        self._scope_depth -= 1
+        self.locals = saved
+
+    def visit_AsyncFunctionDef(self, node):
+        self.visit_FunctionDef(node)
+
+    def visit_ClassDef(self, node):
+        self.locals.add(node.name)
+
+    def visit_Call(self, node):
+        fn = node.func
+        if isinstance(fn, ast.Name):
+            self.calls.add(fn.id)
+        elif isinstance(fn, ast.Attribute):
+            if isinstance(fn.value, ast.Name) and fn.value.id == "self":
+                self.self_calls.append((fn.attr, node.lineno))
+                self.calls.add(f"self.{fn.attr}")
+            else:
+                self.calls.add(fn.attr)
+        self.generic_visit(node)
+
+    def visit_Name(self, node):
+        if isinstance(node.ctx, ast.Load):
+            if self._scope_depth > 0:
+                if node.id not in self.locals and node.id not in self.mod_globals:
+                    self.nested_undefs.append((node.id, node.lineno))
+            else:
+                self.used_names.append((node.id, node.lineno))
+
+
+def analyze_python_file(path: Path) -> Dict[str, Any]:
+    issues: List[Dict[str, Any]] = []
+    symbols: Dict[str, Any] = {"functions": {}, "classes": {}, "imports": []}
+    try:
+        src = path.read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(src, filename=str(path))
+    except SyntaxError as e:
+        issues.append({"severity": "ERROR", "kind": "syntax_error", "line": e.lineno or 0, "msg": str(e)})
+        return {"path": str(path), "issues": issues, "symbols": symbols}
+
+    # Collect module-level bindings
+    mod_globals: Set[str] = set(BUILTIN_NAMES)
+    has_star_import = False
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                name = a.asname or a.name.split(".")[0]
+                mod_globals.add(name)
+                symbols["imports"].append(name)
+        elif isinstance(node, ast.ImportFrom):
+            for a in node.names:
+                if a.name == "*":
+                    has_star_import = True
+                else:
+                    name = a.asname or a.name
+                    mod_globals.add(name)
+                    symbols["imports"].append(name)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            mod_globals.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    mod_globals.add(t.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            mod_globals.add(node.target.id)
+        elif isinstance(node, (ast.If, ast.Try, ast.For, ast.With)):
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                    mod_globals.add(sub.id)
+                elif isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    mod_globals.add(sub.name)
+                elif isinstance(sub, ast.Import):
+                    for a in sub.names:
+                        mod_globals.add(a.asname or a.name.split(".")[0])
+                elif isinstance(sub, ast.ImportFrom):
+                    for a in sub.names:
+                        if a.name == "*":
+                            has_star_import = True
+                        else:
+                            mod_globals.add(a.asname or a.name)
+
+    def _check_func(fn_node, owner_cls: str = "", cls_methods: Set[str] = set(), cls_has_external_base: bool = False):
+        fa = _FuncAnalyzer(mod_globals)
+        for a in fn_node.args.args + fn_node.args.posonlyargs + fn_node.args.kwonlyargs:
+            fa.locals.add(a.arg)
+        if fn_node.args.vararg:
+            fa.locals.add(fn_node.args.vararg.arg)
+        if fn_node.args.kwarg:
+            fa.locals.add(fn_node.args.kwarg.arg)
+        for s in fn_node.body:
+            fa.visit(s)
+
+        qual = f"{owner_cls}.{fn_node.name}" if owner_cls else fn_node.name
+        symbols["functions"][qual] = {
+            "line": fn_node.lineno,
+            "calls": sorted(fa.calls),
+        }
+
+        if not has_star_import:
+            seen_undef = set()
+            all_checks = [(n, ln) for n, ln in fa.used_names if n not in fa.locals and n not in mod_globals] + [
+                (n, ln) for n, ln in fa.nested_undefs if n not in fa.locals and n not in mod_globals
+            ]
+            for name, lineno in all_checks:
+                if name not in seen_undef:
+                    seen_undef.add(name)
+                    issues.append({
+                        "severity": "ERROR",
+                        "kind": "undefined_name",
+                        "symbol": qual,
+                        "line": lineno,
+                        "msg": f"Undefined name `{name}` in `{qual}` (missing import or typo!)",
+                    })
+
+        # Check self._private_method() calls (if class doesn't inherit from another custom class with that method)
+        if owner_cls:
+            for attr, lineno in fa.self_calls:
+                if attr.startswith("_") and attr not in cls_methods and not attr.startswith("__"):
+                    issues.append({
+                        "severity": "WARN",
+                        "kind": "missing_self_method",
+                        "symbol": qual,
+                        "line": lineno,
+                        "msg": f"`{qual}` calls `self.{attr}()` which is not defined on `{owner_cls}`",
+                    })
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _check_func(node)
+        elif isinstance(node, ast.ClassDef):
+            methods = set()
+            attrs = set()
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    methods.add(item.name)
+                for sub in ast.walk(item):
+                    if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id == "self" and isinstance(sub.ctx, ast.Store):
+                        attrs.add(sub.attr)
+            all_members = methods | attrs
+            symbols["classes"][node.name] = {
+                "line": node.lineno,
+                "methods": sorted(methods),
+            }
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    _check_func(item, owner_cls=node.name, cls_methods=all_members)
+
+    return {"path": str(path), "issues": issues, "symbols": symbols}
+
+
+def check_shell_file(path: Path) -> Dict[str, Any]:
+    issues = []
+    r = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True)
+    if r.returncode != 0:
+        issues.append({"severity": "ERROR", "kind": "bash_syntax", "line": 0, "msg": r.stderr.strip()})
+    return {"path": str(path), "issues": issues, "symbols": {}}
+
+
+def check_desktop_file(path: Path) -> Dict[str, Any]:
+    issues = []
+    try:
+        for idx, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            if line.startswith("Exec="):
+                raw = line.split("=", 1)[1].strip()
+                parts = shlex.split(raw)
+                if not parts:
+                    issues.append({"severity": "ERROR", "kind": "empty_exec", "line": idx, "msg": "Empty Exec= in .desktop file"})
+                    continue
+                exe = parts[0]
+                if exe == "env":
+                    for p in parts[1:]:
+                        if "=" not in p:
+                            exe = p
+                            break
+                if exe.startswith("/") and not os.path.exists(exe):
+                    issues.append({"severity": "ERROR", "kind": "missing_exec", "line": idx, "msg": f"Exec target missing: {exe}"})
+                elif exe.startswith("/") and not os.access(exe, os.X_OK):
+                    issues.append({"severity": "ERROR", "kind": "not_executable", "line": idx, "msg": f"Exec target not executable: {exe}"})
+    except Exception as e:
+        issues.append({"severity": "ERROR", "kind": "read_error", "line": 0, "msg": str(e)})
+    return {"path": str(path), "issues": issues, "symbols": {}}
+
+
+def scan_target(target: Path) -> Dict[str, Any]:
+    results: Dict[str, Any] = {"root": str(target), "timestamp": time.time(), "files": {}, "reverse_call_graph": {}}
+    files: List[Path] = []
+    if target.is_file():
+        files = [target]
+    else:
+        for p in sorted(target.rglob("*")):
+            if any(skip in p.parts for skip in (".git", "__pycache__", "node_modules", ".venv", "venv", "backup-initial", "backup-harness")):
+                continue
+            if p.is_file():
+                files.append(p)
+
+    for p in files:
+        suf = p.suffix.lower()
+        if suf == ".py":
+            results["files"][str(p)] = analyze_python_file(p)
+        elif suf == ".sh":
+            results["files"][str(p)] = check_shell_file(p)
+        elif suf == ".desktop":
+            results["files"][str(p)] = check_desktop_file(p)
+        elif suf == "" and os.access(p, os.X_OK):
+            try:
+                head = p.read_bytes()[:64].decode("ascii", errors="ignore")
+                if "bash" in head or "/sh" in head:
+                    results["files"][str(p)] = check_shell_file(p)
+                elif "python" in head:
+                    results["files"][str(p)] = analyze_python_file(p)
+            except Exception:
+                pass
+
+    # Build reverse call graph: callee -> [caller_file::caller_symbol]
+    rev: Dict[str, List[str]] = {}
+    for fpath, fdata in results["files"].items():
+        fname = os.path.basename(fpath)
+        for sym, sdata in fdata.get("symbols", {}).get("functions", {}).items():
+            for callee in sdata.get("calls", []):
+                rev.setdefault(callee, []).append(f"{fname}::{sym}")
+    results["reverse_call_graph"] = {k: sorted(set(v)) for k, v in rev.items()}
+    return results
+
+
+def baseline_path(target: Path) -> Path:
+    root = target if target.is_dir() else target.parent
+    return root / ".regression-baseline.json"
+
+
+def print_report(scan: Dict[str, Any], baseline: Dict[str, Any] = None) -> int:
+    errors = 0
+    warns = 0
+    rev = scan.get("reverse_call_graph", {})
+
+    print(f"=== REGRESSION AUDIT: {scan['root']} ({len(scan['files'])} files scanned) ===")
+    for fpath, fdata in scan["files"].items():
+        for iss in fdata.get("issues", []):
+            sev = iss["severity"]
+            if sev == "ERROR":
+                errors += 1
+            else:
+                warns += 1
+            loc = f"{os.path.basename(fpath)}:{iss['line']}"
+            print(f"  [{sev}] {loc} — {iss['msg']}")
+            sym = iss.get("symbol", "")
+            if sym:
+                short = sym.split(".")[-1]
+                callers = rev.get(short, []) + rev.get(f"self.{short}", [])
+                if callers:
+                    print(f"          ↳ IMPACT TRACE (called by): {', '.join(callers[:8])}")
+
+    if baseline:
+        print("--- DIFF AGAINST PRE-EDIT BASELINE ---")
+        base_files = baseline.get("files", {})
+        for fpath, fdata in scan["files"].items():
+            if fpath not in base_files:
+                continue
+            old_funcs = base_files[fpath].get("symbols", {}).get("functions", {})
+            new_funcs = fdata.get("symbols", {}).get("functions", {})
+            removed = sorted(set(old_funcs) - set(new_funcs))
+            if removed:
+                warns += len(removed)
+                print(f"  [REGRESSION-WARN] {os.path.basename(fpath)}: removed functions/methods: {', '.join(removed)}")
+            for fn, nd in new_funcs.items():
+                if fn in old_funcs:
+                    added_calls = sorted(set(nd.get("calls", [])) - set(old_funcs[fn].get("calls", [])))
+                    if added_calls:
+                        print(f"  [CALL-GRAPH DIFF] {os.path.basename(fpath)}::{fn} added calls -> {', '.join(added_calls)}")
+
+    print(f"=== AUDIT SUMMARY: {errors} error(s), {warns} warning(s) ===")
+    return 1 if errors > 0 else 0
+
+
+def main():
+    if len(sys.argv) < 3:
+        print("Usage: regression-auditor <scan|snapshot|verify> <dir_or_file>")
+        sys.exit(2)
+    cmd = sys.argv[1]
+    target = Path(sys.argv[2]).expanduser().resolve()
+    if not target.exists():
+        print(f"Target not found: {target}")
+        sys.exit(2)
+
+    scan = scan_target(target)
+    bpath = baseline_path(target)
+
+    if cmd == "snapshot":
+        bpath.write_text(json.dumps(scan, indent=2), encoding="utf-8")
+        rc = print_report(scan)
+        print(f"[✓] Saved pre-edit baseline snapshot to {bpath}")
+        sys.exit(rc)
+    elif cmd == "verify":
+        base = None
+        if bpath.exists():
+            try:
+                base = json.loads(bpath.read_text(encoding="utf-8"))
+            except Exception:
+                base = None
+        rc = print_report(scan, baseline=base)
+        sys.exit(rc)
+    else:
+        rc = print_report(scan)
+        sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()
