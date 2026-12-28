@@ -40,18 +40,27 @@ public class HomeActivity extends Activity {
     private static final String TERMUX_X11_PKG = "com.termux.x11";
     private static final String TERMUX_X11_ACT = "com.termux.x11.MainActivity";
 
+    private static volatile long lastBridgeSyncMs = 0L;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        syncAndroidBridgeJson();
         launchTouchDesktop();
+        syncAndroidBridgeJsonAsync();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        syncAndroidBridgeJson();
         launchTouchDesktop();
+        syncAndroidBridgeJsonAsync();
+    }
+
+    private void syncAndroidBridgeJsonAsync() {
+        long now = System.currentTimeMillis();
+        if (now - lastBridgeSyncMs < 30_000L) return;
+        lastBridgeSyncMs = now;
+        new Thread(this::syncAndroidBridgeJson, "SyncAndroidBridge").start();
     }
 
     private void notifyLinuxShellGoHome() {
