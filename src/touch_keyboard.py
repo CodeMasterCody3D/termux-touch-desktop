@@ -608,7 +608,7 @@ class SwypeKeyCanvas(QWidget):
         self._start_key: Optional[str] = None
         self._back_timer = QTimer(self)
         self._back_timer.setInterval(75)
-        self._back_timer.timeout.connect(lambda: send_x11_key("BackSpace", self.kbd._mods()))
+        self._back_timer.timeout.connect(self.kbd._on_backspace)
 
     def _current_rows(self) -> List[List[str]]:
         if self.kbd.layer == 0:
@@ -710,6 +710,25 @@ class SwypeKeyCanvas(QWidget):
             p.setPen(fg)
             p.drawText(r, Qt.AlignmentFlag.AlignCenter, disp)
 
+        # Draw crisp Android Gboard-style floating key pop-up preview above thumb when pressing a key!
+        if self.pressed_key and not self.swiping and len(self.pressed_key) == 1:
+            for k, r in self.key_rects:
+                if k == self.pressed_key:
+                    pop_w = max(r.width() * 1.28, 44.0)
+                    pop_h = max(r.height() * 1.15, 48.0)
+                    px = max(2.0, min(self.width() - pop_w - 2.0, r.center().x() - pop_w / 2.0))
+                    py = max(2.0, r.top() - pop_h - 4.0)
+                    pop_rect = QRectF(px, py, pop_w, pop_h)
+                    p.setBrush(QColor("#2E3B55"))
+                    p.setPen(QPen(QColor("#74B3FF"), 1.6))
+                    p.drawRoundedRect(pop_rect, 12.0, 12.0)
+                    ch_disp = k.upper() if (self.kbd.layer == 0 and self.kbd.shift) else k
+                    scale_f = max(1.0, min(1.85, self.width() / 600.0))
+                    p.setFont(QFont("Noto Sans", int(round(22 * scale_f)), QFont.Weight.Bold))
+                    p.setPen(QColor("#FFFFFF"))
+                    p.drawText(pop_rect, Qt.AlignmentFlag.AlignCenter, ch_disp)
+                    break
+
         # Draw live glowing Swype glide trail!
         if self.swiping and len(self.trail) >= 2:
             path = QPainterPath(self.trail[0])
@@ -736,7 +755,7 @@ class SwypeKeyCanvas(QWidget):
         self.trail = [pt]
         self.swiping = False
         if k == "BACK":
-            send_x11_key("BackSpace", self.kbd._mods())
+            self.kbd._on_backspace()
             self._back_timer.start()
         self.update()
 
@@ -787,7 +806,9 @@ class SwypeKeyCanvas(QWidget):
         elif start_k:
             if start_k == "BACK":
                 return  # already sent on press
-            self.kbd.handle_key_tap(start_k)
+            # Use release-point key (end_k) for forgiving Android-style thumb taps when both are single chars
+            target_k = end_k if (end_k and len(end_k) == 1 and len(start_k) == 1) else start_k
+            self.kbd.handle_key_tap(target_k)
 
 
 class SwypeSpaceBar(QPushButton):
@@ -1249,13 +1270,47 @@ class TouchKeyboard(QWidget):
             self.body_stack.setCurrentIndex(1)
             self.btn_emoji.setText("ABC")
 
+    def _on_backspace(self):
+        self._haptic_tap(0.85)
+        send_x11_key("BackSpace", self._mods())
+        if self.current_word_buf:
+            self.current_word_buf = self.current_word_buf[:-1]
+            self._refresh_typing_bar()
+
     def _on_space(self):
         self._haptic_tap(1.0)
-        send_x11_key("space", self._mods())
+        now = time.monotonic()
+        last_sp = getattr(self, "_last_space_ts", 0.0)
+        # Double-tap Space within 360ms after a word -> Gboard-style ". " + auto-cap next sentence!
+        if not self.current_word_buf and (now - last_sp) <= 0.36 and self.prev_word is not None:
+            self._last_space_ts = 0.0
+            send_backspaces(1)
+            send_x11_text(". ")
+            self.prev_word = None
+            self._refresh_next_word_bar()
+            return
+        self._last_space_ts = now
+
         if self.current_word_buf:
-            self.swype_decoder.learn(self.prev_word, self.current_word_buf)
-            self.prev_word = self.current_word_buf
+            raw_w = self.current_word_buf
+            fix = self.swype_decoder.quick_autocorrect(raw_w)
+            if fix and fix != raw_w:
+                # Preserve sentence-start capitalization if we were at start of sentence
+                if self.prev_word is None and self.kbd_cfg.get("auto_capitalize", True):
+                    fix = fix[0].upper() + fix[1:]
+                send_backspaces(len(raw_w))
+                send_x11_text(fix + " ")
+                self.swype_decoder.learn(self.prev_word, fix.lower())
+                self.prev_word = fix.lower()
+                self.current_word_buf = ""
+                self._refresh_next_word_bar()
+                return
+            send_x11_key("space", self._mods())
+            self.swype_decoder.learn(self.prev_word, raw_w)
+            self.prev_word = raw_w
             self.current_word_buf = ""
+        else:
+            send_x11_key("space", self._mods())
         self._refresh_next_word_bar()
 
     def _on_enter_pressed(self):
@@ -1324,14 +1379,23 @@ class TouchKeyboard(QWidget):
     def _emit_char(self, ch: str):
         self._haptic_tap(1.0)
         self.last_swyped_len = 0
+        self._last_space_ts = 0.0
         if self.ctrl or self.alt:
             send_x11_key(ch.lower(), self._mods())
             self._clear_oneshot_mods()
             return
-        out = ch.upper() if (self.shift and self.layer == 0) else ch
+        auto_cap = (
+            self.kbd_cfg.get("auto_capitalize", True)
+            and self.layer == 0
+            and ch.isalpha()
+            and self.prev_word is None
+            and not self.current_word_buf
+        )
+        out = ch.upper() if ((self.shift and self.layer == 0) or auto_cap) else ch
         send_x11_text(out)
         if ch.isalpha():
             self.current_word_buf += ch.lower()
+            self._refresh_typing_bar()
         elif ch in ".!?":
             if self.current_word_buf:
                 self.swype_decoder.learn(self.prev_word, self.current_word_buf)
@@ -1374,6 +1438,14 @@ class TouchKeyboard(QWidget):
         self._clear_oneshot_mods()
         self._show_suggestions(cands, mode="replace")
 
+    def _refresh_typing_bar(self):
+        if not self.current_word_buf:
+            self._refresh_next_word_bar()
+            return
+        cands = self.swype_decoder.suggest_for_typing(self.current_word_buf, prev_word=self.prev_word, top_k=4)
+        if cands:
+            self._show_suggestions(cands, mode="complete")
+
     def _refresh_next_word_bar(self):
         preds = self.swype_decoder.predict_next(self.prev_word, top_k=4)
         self._show_suggestions(preds, mode="next")
@@ -1386,14 +1458,24 @@ class TouchKeyboard(QWidget):
             if w:
                 w.deleteLater()
         for idx, word in enumerate(cands):
-            style_id = "SuggPrimary" if (idx == 0 and mode == "replace") else "SuggBtn"
+            style_id = "SuggPrimary" if (idx == 0 and mode in ("replace", "complete")) else "SuggBtn"
             b = self._make_key(word, style_id, cb=lambda checked=False, w=word, m=mode: self._on_sugg_tap(w, m))
             b.setMinimumHeight(34)
             self.sugg_lay.addWidget(b, 1)
         self.sugg_bar.show()
 
     def _on_sugg_tap(self, word: str, mode: str):
-        if mode == "replace" and self.last_swyped_len > 0:
+        self._haptic_tap(0.95)
+        if mode == "complete" and self.current_word_buf:
+            send_backspaces(len(self.current_word_buf))
+            out = word.capitalize() if (self.prev_word is None and self.kbd_cfg.get("auto_capitalize", True)) else word
+            QTimer.singleShot(40, lambda: send_x11_text(out + " "))
+            self.swype_decoder.learn(self.prev_word, word)
+            self.prev_word = word
+            self.current_word_buf = ""
+            self.last_swyped_len = len(out) + 1
+            self._refresh_next_word_bar()
+        elif mode == "replace" and self.last_swyped_len > 0:
             send_backspaces(self.last_swyped_len)
             prev_ctx = getattr(self, "_swype_prev_context", None)
             out = word.capitalize() if prev_ctx is None else word

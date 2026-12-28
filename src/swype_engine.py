@@ -326,6 +326,118 @@ class SwypeDecoder:
                     break
         return out
 
+    def suggest_for_typing(
+        self,
+        prefix: str,
+        prev_word: Optional[str] = None,
+        top_k: int = 4,
+    ) -> List[str]:
+        """Fast (<0.3ms) live prefix completions + 1-edit typo suggestions while typing."""
+        p = (prefix or "").strip().lower()
+        if not p:
+            return self.predict_next(prev_word, top_k=top_k)
+
+        vocab = list(FREQ_RANK.keys())
+        for uw in self.user_unigrams:
+            if uw not in FREQ_RANK:
+                vocab.append(uw)
+
+        scored: List[Tuple[float, str]] = []
+        plen = len(p)
+        for w in vocab:
+            wlen = len(w)
+            base_rank = FREQ_RANK.get(w, 400) * 0.0015
+            ctx = self._context_bonus(w, prev_word)
+            if w == p:
+                scored.append((-1.5 + base_rank - ctx, w))
+            elif w.startswith(p):
+                # Prefer tighter completions & high-frequency words
+                scored.append((-0.8 + (wlen - plen) * 0.06 + base_rank - ctx, w))
+            elif plen >= 2 and abs(wlen - plen) <= 1:
+                # Fast Damerau-Levenshtein <= 1 check (catches transpositions like 'teh'->'the' & 1-char typos)
+                if self._edit_dist_le1(p, w):
+                    scored.append((0.25 + base_rank - ctx, w))
+
+        scored.sort(key=lambda t: t[0])
+        out: List[str] = []
+        for _, w in scored:
+            if w not in out:
+                out.append(w)
+                if len(out) >= top_k:
+                    break
+        return out
+
+    @staticmethod
+    def _edit_dist_le1(a: str, b: str) -> bool:
+        la, lb = len(a), len(b)
+        if abs(la - lb) > 1:
+            return False
+        if la == lb:
+            diffs = [i for i in range(la) if a[i] != b[i]]
+            if len(diffs) == 1:
+                return True
+            if len(diffs) == 2 and diffs[1] == diffs[0] + 1:
+                return a[diffs[0]] == b[diffs[1]] and a[diffs[1]] == b[diffs[0]]
+            return False
+        # Insertion / deletion of 1 char
+        short, long_ = (a, b) if la < lb else (b, a)
+        i = j = 0
+        skipped = False
+        while i < len(short) and j < len(long_):
+            if short[i] == long_[j]:
+                i += 1
+                j += 1
+            elif not skipped:
+                skipped = True
+                j += 1
+            else:
+                return False
+        return True
+
+    # Instant high-confidence autocorrections on Space (matches Android Gboard feel)
+    QUICK_FIXES: Dict[str, str] = {
+        "i": "I",
+        "teh": "the",
+        "hte": "the",
+        "adn": "and",
+        "nad": "and",
+        "taht": "that",
+        "waht": "what",
+        "wrok": "work",
+        "jsut": "just",
+        "recieve": "receive",
+        "becuase": "because",
+        "beacuse": "because",
+        "thier": "their",
+        "yuor": "your",
+        "im": "I'm",
+        "ive": "I've",
+        "ill": "I'll",
+        "dont": "don't",
+        "cant": "can't",
+        "wont": "won't",
+        "didnt": "didn't",
+        "doesnt": "doesn't",
+        "isnt": "isn't",
+        "arent": "aren't",
+        "wasnt": "wasn't",
+        "werent": "weren't",
+        "havent": "haven't",
+        "hasnt": "hasn't",
+        "shouldnt": "shouldn't",
+        "wouldnt": "wouldn't",
+        "couldnt": "couldn't",
+        "youre": "you're",
+        "theyre": "they're",
+        "thats": "that's",
+        "whats": "what's",
+        "heres": "here's",
+        "theres": "there's",
+    }
+
+    def quick_autocorrect(self, word: str) -> Optional[str]:
+        return self.QUICK_FIXES.get((word or "").lower())
+
 
 if __name__ == "__main__":
     dec = SwypeDecoder()
