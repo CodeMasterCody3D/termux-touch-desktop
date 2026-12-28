@@ -990,6 +990,7 @@ class TouchKeyboard(QWidget):
         self.watcher.text_tapped.connect(self._on_textbox_tapped)
         self.watcher.outside_tapped.connect(lambda: self.hide_keyboard() if self.kbd_cfg.get("tap_outside_to_hide", True) else None)
         self.watcher.start()
+        self._apply_live_cfg(initial=True)
 
     def _on_textbox_tapped(self):
         if not self.kbd_cfg.get("auto_open_on_textbox", True):
@@ -997,8 +998,9 @@ class TouchKeyboard(QWidget):
         # If user switched to Android Keyboard mode in Touch Settings, trigger the real Android soft keyboard
         # ONLY if it isn't already open (sh >= full_h - 140)!
         try:
+            import json as _json
             cfg_p = Path.home() / ".config" / "touch-desktop" / "config.json"
-            if cfg_p.exists() and json.loads(cfg_p.read_text(encoding="utf-8")).get("keyboard_mode") == "android":
+            if cfg_p.exists() and _json.loads(cfg_p.read_text(encoding="utf-8")).get("keyboard_mode") == "android":
                 sw, sh = self._screen_size()
                 fh_map = getattr(self, "_full_h_by_w", {})
                 if sh > fh_map.get(sw, 0):
@@ -1015,7 +1017,6 @@ class TouchKeyboard(QWidget):
         if self.kbd_cfg.get("haptic_enabled", True):
             ms = int(round(int(self.kbd_cfg.get("haptic_ms", 18)) * factor))
             trigger_haptic(ms)
-        self._apply_live_cfg(initial=True)
 
     def _build_emoji_page(self) -> QWidget:
         w = QWidget()
