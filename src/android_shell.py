@@ -2615,6 +2615,49 @@ class AndroidContextPill(QWidget):
         self._auto_hide.start()
 
 
+class AndroidHomeSignalListener(QThread):
+    """Listens on localhost UDP 47292 for 'H' from TouchDesktopHome.apk so Android's Home button goes straight to One UI Home."""
+
+    go_home = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._running = True
+        self._sock = None
+
+    def stop(self):
+        self._running = False
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+
+    def run(self):
+        import socket
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", 47292))
+            sock.settimeout(1.0)
+            self._sock = sock
+        except Exception:
+            return
+        while self._running:
+            try:
+                data, _ = sock.recvfrom(64)
+                if data.strip() == b"H":
+                    self.go_home.emit()
+            except socket.timeout:
+                continue
+            except Exception:
+                break
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
 class TopBarStatusWindow(QWidget):
     """Persistent top-bar LTE/signal + battery status pill docked cleanly inside the top panel next to tray icons."""
 
@@ -2695,6 +2738,10 @@ class AndroidShell(QWidget):
         self.lp_watcher = UniversalLongPressWatcher(lambda: self._screen_rect()[1], self.nav_height)
         self.lp_watcher.long_pressed.connect(self._on_universal_long_press)
         self.lp_watcher.start()
+
+        self.home_sig_listener = AndroidHomeSignalListener(self)
+        self.home_sig_listener.go_home.connect(self.toggle_home)
+        self.home_sig_listener.start()
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(16, 4, 16, 4)

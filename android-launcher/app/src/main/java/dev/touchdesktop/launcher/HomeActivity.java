@@ -16,6 +16,9 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -51,7 +54,18 @@ public class HomeActivity extends Activity {
         launchTouchDesktop();
     }
 
+    private void notifyLinuxShellGoHome() {
+        new Thread(() -> {
+            try (DatagramSocket sock = new DatagramSocket()) {
+                byte[] msg = "H".getBytes(StandardCharsets.UTF_8);
+                DatagramPacket pkt = new DatagramPacket(msg, msg.length, InetAddress.getByName("127.0.0.1"), 47292);
+                sock.send(pkt);
+            } catch (Exception ignored) {}
+        }, "NotifyLinuxHome").start();
+    }
+
     private void launchTouchDesktop() {
+        notifyLinuxShellGoHome();
         try {
             Intent x11 = new Intent(Intent.ACTION_MAIN);
             x11.setComponent(new ComponentName(TERMUX_X11_PKG, TERMUX_X11_ACT));
