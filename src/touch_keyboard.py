@@ -566,6 +566,11 @@ class SwypeKeyCanvas(QWidget):
         self.setMinimumHeight(186)
         self.key_rects: List[Tuple[str, QRectF]] = []
         self.pressed_key: Optional[str] = None
+        self._flash_key: Optional[str] = None
+        self._flash_timer = QTimer(self)
+        self._flash_timer.setSingleShot(True)
+        self._flash_timer.setInterval(65)
+        self._flash_timer.timeout.connect(self._clear_flash)
         self.trail: List[QPointF] = []
         self.swiping: bool = False
         self._start_pt: Optional[QPointF] = None
@@ -683,12 +688,13 @@ class SwypeKeyCanvas(QWidget):
         p = QPainter(self)
         p.drawPixmap(0, 0, self._base_pixmap)
 
-        # Paint ONLY the active pressed key highlight + crisp pop-up bubble (~38x faster than repainting all keys!)
-        if self.pressed_key:
+        # Paint ONLY the active pressed/flashing key highlight + crisp pop-up bubble (~38x faster!)
+        active_k = self.pressed_key or self._flash_key
+        if active_k:
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
             scale_f = max(1.0, min(1.85, self.width() / 600.0))
             for k, r in self.key_rects:
-                if k == self.pressed_key:
+                if k == active_k:
                     rad = max(10.0, min(18.0, r.height() * 0.16))
                     p.setBrush(QColor("#4C9AFF"))
                     p.setPen(QPen(QColor("#74B3FF"), 1.2))
@@ -726,12 +732,23 @@ class SwypeKeyCanvas(QWidget):
 
         p.end()
 
+    def _clear_flash(self):
+        self._flash_key = None
+        self.update()
+
+    def mouseDoubleClickEvent(self, ev):
+        # CRITICAL: Qt turns fast repeated taps (<400ms) into doubleClick instead of mousePress!
+        # Forward immediately so fast typing NEVER drops double letters (ee, ll, tt, oo, etc.)!
+        self.mousePressEvent(ev)
+
     def mousePressEvent(self, ev):
         if ev.button() != Qt.MouseButton.LeftButton:
             return
         pt = ev.position()
         k = self._hit_key(pt)
         self.pressed_key = k
+        self._flash_key = k
+        self._flash_timer.stop()
         self._start_pt = pt
         self._start_key = k
         self.trail = [pt]
@@ -739,7 +756,7 @@ class SwypeKeyCanvas(QWidget):
         if k == "BACK":
             self.kbd._on_backspace()
             self._back_timer.start()
-        self.update()
+        self.repaint()
 
     def mouseMoveEvent(self, ev):
         if self._start_pt is None:
@@ -780,6 +797,11 @@ class SwypeKeyCanvas(QWidget):
         self._start_key = None
         self.trail.clear()
         self.swiping = False
+        if start_k and not was_swiping:
+            self._flash_key = end_k if (end_k and len(end_k) == 1 and len(start_k) == 1) else start_k
+            self._flash_timer.start()
+        else:
+            self._flash_key = None
         self.update()
 
         if was_swiping and start_k and end_k and len(end_k) == 1 and end_k.isalpha() and len(trail_copy) >= 3:
@@ -805,6 +827,10 @@ class SwypeSpaceBar(QPushButton):
         self._press_x: Optional[float] = None
         self._last_step_x: float = 0.0
         self._swiped = False
+
+    def mouseDoubleClickEvent(self, ev):
+        # Forward fast double-taps on Spacebar so double-space -> ". " works every time!
+        self.mousePressEvent(ev)
 
     def mousePressEvent(self, ev):
         if ev.button() == Qt.MouseButton.LeftButton:
@@ -1201,11 +1227,16 @@ class TouchKeyboard(QWidget):
         return 600, 1291
 
     def _screen_h(self) -> int:
-        return self._screen_size()[1]
+        return int(getattr(self, "_cached_screen_h", 1453))
 
     def _kbd_rect(self) -> Tuple[int, int, int, int, bool]:
+        return getattr(self, "_cached_kbd_rect", (0, 900, 672, 450, False))
+
+    def _sync_cached_bounds(self):
+        sw, sh = self._screen_size()
+        self._cached_screen_h = sh
         g = self.geometry()
-        return g.x(), g.y(), g.width(), g.height(), self.isVisible()
+        self._cached_kbd_rect = (g.x(), g.y(), g.width(), g.height(), self.isVisible())
 
     def _make_key(self, label: str, obj_name: str, checkable: bool = False, cb=None) -> QPushButton:
         b = QPushButton(label)
@@ -1545,6 +1576,7 @@ class TouchKeyboard(QWidget):
         self.move(0, y)
         self.show()
         self.raise_()
+        self._sync_cached_bounds()
         try:
             VISIBLE_STATE_FILE.write_text(f"1 {y} {kh}", encoding="utf-8")
         except OSError:
@@ -1619,6 +1651,7 @@ class TouchKeyboard(QWidget):
             sw, _ = self._screen_size()
             set_keyboard_dock_strut(int(self.winId()), 0, sw)
             self.hide()
+            self._sync_cached_bounds()
             # Signal AndroidShell to immediately re-fit the active maximized app (prevents staying squished!)
             try:
                 Path("/tmp/touch-kbd-hidden").write_text("1", encoding="utf-8")
