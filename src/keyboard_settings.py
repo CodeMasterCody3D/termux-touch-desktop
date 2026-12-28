@@ -175,7 +175,7 @@ class KeyboardSettingsWindow(QMainWindow):
         tab_bar = QHBoxLayout()
         tab_bar.setSpacing(6)
         self.tab_btns = []
-        for idx, name in enumerate(["Layout & Size", "Swype & Typing", "Behavior"]):
+        for idx, name in enumerate(["Layout && Size", "Swype && Typing", "Behavior"]):
             b = QPushButton(name)
             b.setObjectName("TabBtn")
             b.setCheckable(True)
@@ -438,7 +438,14 @@ def main():
     app = QApplication(sys.argv)
     app.setFont(QFont("Noto Sans", 11))
     win = KeyboardSettingsWindow()
-    win.show()
+    try:
+        ui_mode = json.loads((Path.home() / ".config" / "touch-desktop" / "config.json").read_text(encoding="utf-8")).get("ui_mode", "phone")
+    except Exception:
+        ui_mode = "phone"
+    if ui_mode != "desktop":
+        win.showMaximized()
+    else:
+        win.show()
     sys.exit(app.exec())
 
 
