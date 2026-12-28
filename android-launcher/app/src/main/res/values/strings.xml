@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="bridge_service_desc">Enables instant Android keyboard auto-open in Termux:X11 and ultra-low-latency native taptic feedback for Linux Touch Keyboard (local loopback only).</string>
+</resources>

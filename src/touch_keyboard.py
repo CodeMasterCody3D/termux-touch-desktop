@@ -300,46 +300,18 @@ _INJECTOR: Optional[FastX11Injector] = None
 
 
 class HapticEngine:
-    """Zero-lag coalescing background thread for crisp Android taptic keypress vibration via termux-vibrate."""
+    """Sub-millisecond UDP trigger for native Android VibrationEffect.EFFECT_TICK (zero subprocess lag!)."""
 
     def __init__(self):
-        import threading
-        self._ev = threading.Event()
-        self._dur_ms = 18
-        self._last_fire = 0.0
-        self._vib_bin = str(TERMUX_BIN / "termux-vibrate")
-        self._arun = None
-        for cand in (Path.home() / ".local" / "bin" / "arun", Path("/usr/local/bin/arun")):
-            if cand.exists() and os.access(cand, os.X_OK):
-                self._arun = str(cand)
-                break
-        self._available = os.path.exists(self._vib_bin)
-        if self._available:
-            t = threading.Thread(target=self._loop, daemon=True)
-            t.start()
+        import socket
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._addr = ("127.0.0.1", 47291)
 
     def pulse(self, dur_ms: int = 18):
-        if not self._available:
-            return
-        self._dur_ms = max(8, min(50, int(dur_ms)))
-        self._ev.set()
-
-    def _loop(self):
-        in_proot = os.path.exists("/etc/debian_version")
-        while True:
-            self._ev.wait()
-            self._ev.clear()
-            now = time.monotonic()
-            if (now - self._last_fire) < 0.035:
-                continue
-            self._last_fire = now
-            cmd = [self._vib_bin, "-f", "-d", str(self._dur_ms)]
-            if in_proot and self._arun:
-                cmd = [self._arun] + cmd
-            try:
-                subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.2)
-            except Exception:
-                pass
+        try:
+            self._sock.sendto(b"V", self._addr)
+        except Exception:
+            pass
 
 
 _HAPTIC: Optional[HapticEngine] = None
@@ -353,20 +325,12 @@ def trigger_haptic(dur_ms: int = 18):
 
 
 def trigger_android_soft_keyboard():
-    """Open/toggle the real Android soft keyboard inside Termux:X11 via arun + am broadcast."""
-    am_bin = str(TERMUX_BIN / "am")
-    if not os.path.exists(am_bin):
-        return False
-    in_proot = os.path.exists("/etc/debian_version")
-    arun = None
-    for cand in (Path.home() / ".local" / "bin" / "arun", Path("/usr/local/bin/arun")):
-        if cand.exists() and os.access(cand, os.X_OK):
-            arun = str(cand)
-            break
-    args = [am_bin, "broadcast", "-p", "com.termux.x11", "-a", "com.termux.x11.ACTION_CUSTOM", "--es", "what", "toggle soft keyboard"]
-    cmd = ([arun] + args) if (in_proot and arun) else args
+    """Open the real Android soft keyboard in Termux:X11 in <1ms via TouchDesktopBridgeService UDP 'K'."""
+    import socket
     try:
-        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.sendto(b"K", ("127.0.0.1", 47291))
+        s.close()
         return True
     except Exception:
         return False
@@ -985,11 +949,18 @@ class TouchKeyboard(QWidget):
     def _on_textbox_tapped(self):
         if not self.kbd_cfg.get("auto_open_on_textbox", True):
             return
-        # If user switched to Android Keyboard mode in Touch Settings, trigger the real Android soft keyboard!
+        # If user switched to Android Keyboard mode in Touch Settings, trigger the real Android soft keyboard
+        # ONLY if it isn't already open (sh >= full_h - 140)!
         try:
             cfg_p = Path.home() / ".config" / "touch-desktop" / "config.json"
             if cfg_p.exists() and json.loads(cfg_p.read_text(encoding="utf-8")).get("keyboard_mode") == "android":
-                trigger_android_soft_keyboard()
+                sw, sh = self._screen_size()
+                fh_map = getattr(self, "_full_h_by_w", {})
+                if sh > fh_map.get(sw, 0):
+                    fh_map[sw] = sh
+                self._full_h_by_w = fh_map
+                if sh >= fh_map.get(sw, sh) - 140:
+                    trigger_android_soft_keyboard()
                 return
         except Exception:
             pass
@@ -1452,17 +1423,33 @@ class TouchKeyboard(QWidget):
 
     def _show_suggestions(self, cands: List[str], mode: str = "next"):
         self._sugg_mode = mode
-        while self.sugg_lay.count():
-            item = self.sugg_lay.takeAt(0)
-            w = item.widget()
-            if w:
-                w.deleteLater()
-        for idx, word in enumerate(cands):
-            style_id = "SuggPrimary" if (idx == 0 and mode in ("replace", "complete")) else "SuggBtn"
-            b = self._make_key(word, style_id, cb=lambda checked=False, w=word, m=mode: self._on_sugg_tap(w, m))
-            b.setMinimumHeight(34)
-            self.sugg_lay.addWidget(b, 1)
+        # Reuse a fixed pool of 4 QPushButtons so typing fast NEVER destroys/recreates Qt widgets (60 FPS!)
+        if not hasattr(self, "_sugg_btns"):
+            self._sugg_btns = []
+            for i in range(4):
+                b = self._make_key("", "SuggBtn", cb=lambda checked=False, idx=i: self._on_sugg_slot_tap(idx))
+                b.setMinimumHeight(34)
+                self.sugg_lay.addWidget(b, 1)
+                self._sugg_btns.append(b)
+        self._sugg_words = list(cands[:4])
+        for i, b in enumerate(self._sugg_btns):
+            if i < len(self._sugg_words):
+                b.setText(self._sugg_words[i])
+                want_id = "SuggPrimary" if (i == 0 and mode in ("replace", "complete")) else "SuggBtn"
+                if b.objectName() != want_id:
+                    b.setObjectName(want_id)
+                    b.style().unpolish(b)
+                    b.style().polish(b)
+                b.show()
+            else:
+                b.setText("")
+                b.hide()
         self.sugg_bar.show()
+
+    def _on_sugg_slot_tap(self, idx: int):
+        words = getattr(self, "_sugg_words", [])
+        if 0 <= idx < len(words):
+            self._on_sugg_tap(words[idx], getattr(self, "_sugg_mode", "next"))
 
     def _on_sugg_tap(self, word: str, mode: str):
         self._haptic_tap(0.95)

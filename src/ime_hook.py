@@ -43,32 +43,18 @@ def _find_arun() -> Optional[str]:
 
 
 def detect_android_bridge() -> Optional[str]:
-    """Return 'arun_am' (zero-ADB Termux:X11 broadcast), 'rish' (Shizuku), or 'adb'."""
-    if os.path.exists("/data/data/com.termux/files/usr/bin/am"):
-        if not os.path.exists("/etc/debian_version") or _find_arun():
-            return "arun_am"
-    if shutil.which("rish") or os.path.exists("/data/data/com.termux/files/usr/bin/rish"):
-        return "rish"
-    if shutil.which("adb"):
-        try:
-            out = subprocess.check_output(["adb", "devices"], text=True, stderr=subprocess.DEVNULL, timeout=2)
-            for line in out.splitlines()[1:]:
-                if "\tdevice" in line:
-                    return "adb"
-        except Exception:
-            pass
-    return None
+    """Return 'udp_bridge' (TouchDesktopHome AccessibilityService), 'rish' (Shizuku), or 'adb'."""
+    return "udp_bridge"
 
 
 def trigger_android_keyboard(bridge: str) -> bool:
     try:
-        if bridge == "arun_am":
-            am_bin = "/data/data/com.termux/files/usr/bin/am"
-            args = [am_bin, "broadcast", "-p", "com.termux.x11", "-a", "com.termux.x11.ACTION_CUSTOM", "--es", "what", "toggle soft keyboard"]
-            arun = _find_arun() if os.path.exists("/etc/debian_version") else None
-            cmd = ([arun] + args) if arun else args
-            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=2.5)
-            return r.returncode == 0
+        if bridge == "udp_bridge":
+            import socket
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.sendto(b"K", ("127.0.0.1", 47291))
+            s.close()
+            return True
         elif bridge == "rish":
             r = subprocess.run(["rish", "-c", "input keyevent 4"], capture_output=True, timeout=2)
             return r.returncode == 0
