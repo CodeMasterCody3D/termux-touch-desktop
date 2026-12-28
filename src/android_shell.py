@@ -2518,9 +2518,8 @@ class TopBarStatusWindow(QWidget):
         ph = min(34, top_h - 4)
         self.pill.setFixedHeight(ph)
         self.setFixedSize(pw, ph)
-        # Dock cleanly inside the top bar just to the left of the (H)/clipboard/sound/notif tray icons!
-        tray_reserve = 285 if sw >= 640 else 235
-        x = max(112, sw - tray_reserve - pw - 6)
+        # Dock flush at the FAR TOP-RIGHT corner of the top status bar (true Android status bar layout!)
+        x = max(0, sw - pw - 6)
         y = max(0, (top_h - ph) // 2)
         self.move(x, y)
         if not self.shell.immersive_fullscreen:

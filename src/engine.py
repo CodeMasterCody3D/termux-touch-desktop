@@ -155,10 +155,9 @@ def sync_normalized_icons(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return cfg
 
 
-def get_xfce_dbus_env() -> Dict[str, str]:
-    """Find live DBUS_SESSION_BUS_ADDRESS from running xfce4-session so xfconf-query updates live."""
-    env = dict(os.environ)
-    env.setdefault("DISPLAY", ":0.0")
+def get_xfce_session_env() -> Dict[str, str]:
+    """Read live environment variables from the running native Termux xfce4-session."""
+    result: Dict[str, str] = {}
     try:
         out = subprocess.check_output(["pgrep", "-x", "xfce4-session"], text=True, stderr=subprocess.DEVNULL).strip()
         for pid in out.splitlines():
@@ -166,12 +165,113 @@ def get_xfce_dbus_env() -> Dict[str, str]:
             if environ_path.exists():
                 raw = environ_path.read_bytes().decode("utf-8", errors="ignore")
                 for entry in raw.split("\x00"):
-                    if entry.startswith("DBUS_SESSION_BUS_ADDRESS="):
-                        env["DBUS_SESSION_BUS_ADDRESS"] = entry.split("=", 1)[1]
-                        return env
+                    if "=" in entry:
+                        k, v = entry.split("=", 1)
+                        result[k] = v
+                if result:
+                    return result
     except Exception:
         pass
+    return result
+
+
+def get_xfce_dbus_env() -> Dict[str, str]:
+    """Find live DBUS_SESSION_BUS_ADDRESS from running xfce4-session so xfconf-query updates live."""
+    env = dict(os.environ)
+    env.setdefault("DISPLAY", ":0.0")
+    sess = get_xfce_session_env()
+    if "DBUS_SESSION_BUS_ADDRESS" in sess:
+        env["DBUS_SESSION_BUS_ADDRESS"] = sess["DBUS_SESSION_BUS_ADDRESS"]
     return env
+
+
+def launch_on_termux_host(parts: List[str], extra_env: Optional[Dict[str, str]] = None) -> bool:
+    """Launch a Termux-native command outside Debian PRoot via android-tunneld (`arun -d`).
+
+    Prevents Termux Bionic binaries (xfce4-terminal, xfce4-panel, thunar, firefox, etc.)
+    from being trapped inside PRoot with broken TracerPid + Termux LD_PRELOAD + Debian glibc LD_LIBRARY_PATH.
+    """
+    if not parts:
+        return False
+
+    cmd = list(parts)
+    if os.path.basename(cmd[0]) == "xfce4-terminal":
+        if "--disable-server" not in cmd and "--preferences" not in cmd:
+            cmd.insert(1, "--disable-server")
+
+    arun_bin = shutil.which("arun") or str(HOME / ".local" / "bin" / "arun")
+    in_proot = Path("/etc/debian_version").exists()
+
+    if in_proot and os.path.exists(arun_bin):
+        sess = get_xfce_session_env()
+        host_env: Dict[str, str] = {
+            "DISPLAY": sess.get("DISPLAY") or os.environ.get("DISPLAY") or ":0",
+            "XDG_CONFIG_DIRS": sess.get("XDG_CONFIG_DIRS") or "/data/data/com.termux/files/usr/etc/xdg",
+            "XDG_RUNTIME_DIR": sess.get("XDG_RUNTIME_DIR") or "/data/data/com.termux/files/usr/tmp",
+        }
+        if "DBUS_SESSION_BUS_ADDRESS" in sess:
+            host_env["DBUS_SESSION_BUS_ADDRESS"] = sess["DBUS_SESSION_BUS_ADDRESS"]
+
+        # Copy native Termux GPU/Mesa env from xfce4-session (never Debian's /opt/mesa-freedreno)
+        for k in (
+            "LD_LIBRARY_PATH",
+            "MESA_LOADER_DRIVER_OVERRIDE",
+            "__GLX_VENDOR_LIBRARY_NAME",
+            "__EGL_VENDOR_LIBRARY_FILENAMES",
+            "VK_DRIVER_FILES",
+            "VK_ICD_FILENAMES",
+            "vblank_mode",
+            "MESA_VK_WSI_PRESENT_MODE",
+            "MESA_NO_ERROR",
+            "MESA_GL_VERSION_OVERRIDE",
+            "MESA_GLES_VERSION_OVERRIDE",
+            "TU_DEBUG",
+            "ZINK_DESCRIPTORS",
+            "WEBKIT_DISABLE_DMABUF_RENDERER",
+            "LIBGL_ALWAYS_SOFTWARE",
+            "GALLIUM_DRIVER",
+        ):
+            v = sess.get(k)
+            if v and "/opt/mesa-freedreno" not in v:
+                host_env[k] = v
+
+        # Load unified Touch Desktop DPI/scaling vars
+        if ENV_FILE.is_file():
+            try:
+                for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+                    line = line.strip()
+                    if line.startswith("export ") and "=" in line:
+                        k, v = line[7:].split("=", 1)
+                        host_env[k.strip()] = v.strip().strip('"').strip("'")
+            except Exception:
+                pass
+
+        if extra_env:
+            for k, v in extra_env.items():
+                if k in ("LD_PRELOAD", "PD_CONTAINER", "PROOT_L2S_DIR", "container"):
+                    continue
+                if v and "/opt/mesa-freedreno" in str(v):
+                    continue
+                host_env[k] = str(v)
+
+        env_bin = str(TERMUX_BIN / "env") if (TERMUX_BIN / "env").exists() else "env"
+        tunnel_cmd = [arun_bin, "-d", env_bin] + [f"{k}={v}" for k, v in host_env.items()] + cmd
+        try:
+            r = subprocess.run(tunnel_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            if r.returncode == 0:
+                return True
+        except Exception:
+            pass
+
+    # Fallback when already on native Termux host or tunnel unavailable
+    env = get_xfce_dbus_env()
+    if extra_env:
+        env.update(extra_env)
+    try:
+        subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
+    except Exception:
+        return False
 
 
 def xfconf_set(channel: str, prop: str, value: Any, env: Optional[Dict[str, str]] = None, vtype: Optional[str] = None) -> bool:
@@ -359,6 +459,7 @@ entry {{
     background-color: {panel_bg};
     color: {panel_fg};
     border: 1px solid {panel_border};
+    padding-right: {164 if cfg.get("ui_mode", "phone") != "desktop" else 0}px;
 }}
 .xfce4-panel button {{
     min-height: 24px;
@@ -787,14 +888,8 @@ Categories=System;
     xml_path.parent.mkdir(parents=True, exist_ok=True)
     xml_path.write_text(xml, encoding="utf-8")
 
-    # Relaunch xfce4-panel detached
-    subprocess.Popen(
-        [panel_bin],
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    # Relaunch xfce4-panel detached on native Termux host (never trapped inside PRoot)
+    launch_on_termux_host([panel_bin])
     return f"Rebuilt panels ({ui_mode} mode)"
 
 
@@ -983,7 +1078,7 @@ def restore_backup() -> str:
     if css.exists() and not (BACKUP_DIR / "gtk-3.0" / "gtk.css").exists():
         css.unlink()
 
-    subprocess.Popen([panel_bin], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    launch_on_termux_host([panel_bin])
     return "Restored original XFCE4 backup."
 
 
