@@ -1021,6 +1021,72 @@ def set_home_below_layer(win_id: int) -> None:
         pass
 
 
+def resolve_android_icon(package: str, name: str) -> QIcon:
+    """Return the real extracted Android APK icon if cached on disk, else a colorful squircle letter icon."""
+    key = f"android:{package}"
+    if key in _ICON_CACHE:
+        return _ICON_CACHE[key]
+    p = android_bridge.get_android_icon_path(package)
+    if p is not None and p.is_file():
+        ic = QIcon(str(p))
+        if not ic.isNull():
+            _ICON_CACHE[key] = ic
+            return ic
+    return _make_letter_icon(name, android_bridge.app_badge_color(package))
+
+
+class AndroidIconWorker(QThread):
+    """Thread-safe background extractor for real Android APK icons & labels (uses QImage, never X11)."""
+
+    icon_ready = pyqtSignal(str, str, str)  # package, png_path, real_label
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._running = True
+
+    def stop(self):
+        self._running = False
+
+    def run(self):
+        try:
+            import apk_icon_extractor
+        except Exception:
+            return
+        try:
+            apps = android_bridge.get_android_apps()
+        except Exception:
+            return
+        if not apps:
+            return
+        # Prioritize the 5 quick Home Screen apps first so they appear with real icons immediately!
+        quick_pkgs = {a["package"] for a in android_bridge.get_quick_android_apps()}
+        ordered = [a for a in apps if a["package"] in quick_pkgs] + [a for a in apps if a["package"] not in quick_pkgs]
+        for app in ordered:
+            if not self._running:
+                return
+            pkg = app.get("package", "")
+            if not pkg:
+                continue
+            ir = int(app.get("icon_res", 0) or 0)
+            lr = int(app.get("label_res", 0) or 0)
+            already_icon = android_bridge.get_android_icon_path(pkg)
+            already_label = bool(app.get("real_label"))
+            if already_icon is not None and (already_label or lr == 0):
+                continue
+            if ir == 0 and lr == 0:
+                continue
+            try:
+                icon_p, real_label = apk_icon_extractor.extract_app_icon_and_label(
+                    pkg, icon_res_id=ir, label_res_id=lr, force=False,
+                )
+                if real_label:
+                    android_bridge.update_cached_app_label(pkg, real_label)
+                if (icon_p and icon_p.is_file()) or real_label:
+                    self.icon_ready.emit(pkg, str(icon_p) if (icon_p and icon_p.is_file()) else "", real_label or "")
+            except Exception:
+                continue
+
+
 class AndroidStatusPoller(QThread):
     """Background poller for live Android battery % and LTE/5G signal bars (never blocks Qt UI)."""
 
@@ -1269,6 +1335,29 @@ class HomeOverlay(QWidget):
         self._clock_timer.start(15000)
         self._update_home_clock()
 
+        self._android_tiles: Dict[str, List[QToolButton]] = {}
+        self._icon_worker = AndroidIconWorker(self)
+        self._icon_worker.icon_ready.connect(self._on_android_icon_ready)
+        self._icon_worker.start()
+
+    def _on_android_icon_ready(self, pkg: str, icon_path: str, real_label: str):
+        if icon_path and os.path.isfile(icon_path):
+            ic = QIcon(icon_path)
+            if not ic.isNull():
+                _ICON_CACHE[f"android:{pkg}"] = ic
+                for tb in list(self._android_tiles.get(pkg, [])):
+                    try:
+                        tb.setIcon(ic)
+                    except RuntimeError:
+                        pass
+        if real_label:
+            short = real_label[:12] + "…" if len(real_label) > 13 else real_label
+            for tb in list(self._android_tiles.get(pkg, [])):
+                try:
+                    tb.setText(short)
+                except RuntimeError:
+                    pass
+
     def _build_home_page(self) -> QWidget:
         page = QWidget()
         page.setObjectName("OneUIHome")
@@ -1481,13 +1570,14 @@ class HomeOverlay(QWidget):
             tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
             label = app["name"][:10] + "…" if len(app["name"]) > 11 else app["name"]
             tb.setText(label)
-            tb.setIcon(_make_letter_icon(app["name"], android_bridge.app_badge_color(app["package"])))
-            tb.setIconSize(QSize(38, 38))
+            tb.setIcon(resolve_android_icon(app["package"], app["name"]))
+            tb.setIconSize(QSize(44, 44))
             tb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            tb.setMinimumHeight(68)
+            tb.setMinimumHeight(74)
             tb.clicked.connect(
                 lambda checked, pkg=app["package"], nm=app["name"], act=app.get("activity", ""): self._open_android_app(pkg, nm, act)
             )
+            self._android_tiles.setdefault(app["package"], []).append(tb)
             self.android_quick_row.addWidget(tb)
 
     def show_home_page(self):
@@ -1561,13 +1651,14 @@ class HomeOverlay(QWidget):
                 tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
                 label = app["name"][:12] + "…" if len(app["name"]) > 13 else app["name"]
                 tb.setText(label)
-                tb.setIcon(_make_letter_icon(app["name"], android_bridge.app_badge_color(app["package"])))
-                tb.setIconSize(QSize(42, 42))
-                tb.setMinimumHeight(82)
+                tb.setIcon(resolve_android_icon(app["package"], app["name"]))
+                tb.setIconSize(QSize(44, 44))
+                tb.setMinimumHeight(84)
                 tb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
                 tb.clicked.connect(
                     lambda checked, pkg=app["package"], nm=app["name"], act=app.get("activity", ""): self._open_android_app(pkg, nm, act)
                 )
+                self._android_tiles.setdefault(app["package"], []).append(tb)
                 self.grid.addWidget(tb, idx // cols, idx % cols)
             return
 
@@ -1601,13 +1692,14 @@ class HomeOverlay(QWidget):
                 tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
                 label = app["name"][:12] + "…" if len(app["name"]) > 13 else app["name"]
                 tb.setText(label)
-                tb.setIcon(_make_letter_icon(app["name"], android_bridge.app_badge_color(app["package"])))
-                tb.setIconSize(QSize(42, 42))
-                tb.setMinimumHeight(82)
+                tb.setIcon(resolve_android_icon(app["package"], app["name"]))
+                tb.setIconSize(QSize(44, 44))
+                tb.setMinimumHeight(84)
                 tb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
                 tb.clicked.connect(
                     lambda checked, pkg=app["package"], nm=app["name"], act=app.get("activity", ""): self._open_android_app(pkg, nm, act)
                 )
+                self._android_tiles.setdefault(app["package"], []).append(tb)
                 self.grid.addWidget(tb, tile_idx // cols, tile_idx % cols)
                 tile_idx += 1
 
@@ -1709,6 +1801,10 @@ class HomeOverlay(QWidget):
         if getattr(self.shell, "_quitting", False):
             try:
                 self._status_poller.stop()
+            except Exception:
+                pass
+            try:
+                self._icon_worker.stop()
             except Exception:
                 pass
             super().closeEvent(ev)
@@ -1836,7 +1932,10 @@ class RecentAppCard(QFrame):
         hdr = QHBoxLayout()
         hdr.setSpacing(10)
         icon_lbl = QLabel()
-        ic = resolve_icon(win_info["class"].lower(), win_info["title"])
+        if str(win_info.get("id", "")).startswith("android:"):
+            ic = resolve_android_icon(win_info.get("class", ""), win_info.get("title", "App"))
+        else:
+            ic = resolve_icon(win_info["class"].lower(), win_info["title"])
         icon_lbl.setPixmap(ic.pixmap(30, 30))
         icon_lbl.setFixedSize(32, 32)
         hdr.addWidget(icon_lbl)
@@ -2300,7 +2399,12 @@ class RecentsOverlay(QWidget):
         if wid.startswith("android:"):
             pkg = wid.split(":", 1)[1]
             self.hide()
-            android_bridge.launch_android_app(pkg, pkg)
+            app_name = ""
+            for a in android_bridge.get_android_apps():
+                if a.get("package") == pkg:
+                    app_name = a.get("name", "")
+                    break
+            android_bridge.launch_android_app(pkg, app_name)
             return
         if self._split_first_wid:
             first = self._split_first_wid
