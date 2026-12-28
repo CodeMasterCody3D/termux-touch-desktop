@@ -35,6 +35,7 @@ XDOTOOL = str(TERMUX_BIN / "xdotool") if (TERMUX_BIN / "xdotool").exists() else 
 TOGGLE_SIGNAL_FILE = Path("/tmp/touch-kbd-toggle")
 OPEN_SIGNAL_FILE = Path("/tmp/touch-kbd-open")
 HIDE_SIGNAL_FILE = Path("/tmp/touch-kbd-hide")
+VISIBLE_STATE_FILE = Path("/tmp/touch-kbd-visible")
 RELOAD_SIGNAL_FILE = Path("/tmp/touch-kbd-reload")
 KBD_CFG_PATH = Path.home() / ".config" / "touch-desktop" / "keyboard_config.json"
 SHELL_METRICS_PATH = Path("/tmp/touch-shell-metrics.json")
@@ -431,8 +432,8 @@ class TextBoxTapWatcher(QThread):
         mask = ctypes.c_uint()
         was_pressed = False
         press_x, press_y = 0, 0
+        press_time = 0.0
         last_open = 0.0
-        last_hide = 0.0
 
         while self._running:
             x11.XQueryPointer(
@@ -443,14 +444,18 @@ class TextBoxTapWatcher(QThread):
             pressed = bool(mask.value & (1 << 8))
             if pressed and not was_pressed:
                 press_x, press_y = rx.value, ry.value
+                press_time = time.monotonic()
             elif was_pressed and not pressed:
+                now = time.monotonic()
+                press_dur = now - press_time
                 drag_dist = math.hypot(rx.value - press_x, ry.value - press_y)
                 kx, ky, kw, kh, kvis = self.kbd_rect_fn()
                 sh = self.screen_h_fn()
                 in_kbd = kvis and (kx <= rx.value <= kx + kw and ky <= ry.value <= ky + kh)
                 in_nav = ry.value >= (sh - self.nav_h - 4)
-                # Ignore drags/scrolls (>12px movement) so scrolling NEVER pops up the keyboard!
-                if not in_kbd and not in_nav and drag_dist <= 12.0:
+                # NEVER open or dismiss on long-press (>280ms) or drag/scroll (>12px),
+                # and NEVER dismiss an already-open keyboard on app taps (use Nav Back ◁ or ⌄ to close).
+                if not kvis and not in_kbd and not in_nav and drag_dist <= 12.0 and press_dur <= 0.28:
                     wcls = _active_window_class()
                     is_harness = any(k in wcls for k in ("native_trainer_desktop", "pi-harness", "hyperbolic"))
 
@@ -467,19 +472,14 @@ class TextBoxTapWatcher(QThread):
                     if not is_text and ry.value > 50 and any(tc in wcls for tc in TERMINAL_CLASSES):
                         is_text = True
 
-                    # In Hyperbolic Harness, ignore I-beam taps in the upper read-only chat transcript (<52% height)
-                    # while allowing clean taps in the lower composer typing box (>=52% height)!
-                    if is_harness and is_text and ry.value < int(sh * 0.52):
+                    # In Hyperbolic Harness, ONLY open on clean taps in the lower composer input box (>=62% height),
+                    # never on read-only chat text above it!
+                    if is_harness and is_text and ry.value < int(sh * 0.62):
                         is_text = False
 
-                    now = time.monotonic()
-                    if is_text:
-                        if (now - last_open) > 0.45:
-                            last_open = now
-                            self.text_tapped.emit()
-                    elif kvis and (now - last_open) > 0.65 and (now - last_hide) > 0.45:
-                        last_hide = now
-                        self.outside_tapped.emit()
+                    if is_text and (now - last_open) > 0.45:
+                        last_open = now
+                        self.text_tapped.emit()
             was_pressed = pressed
             time.sleep(0.05)
 
@@ -1098,7 +1098,8 @@ class TouchKeyboard(QWidget):
             m.append("ctrl")
         if self.alt:
             m.append("alt")
-        if self.shift and self.layer == 0:
+        shift_held = (getattr(self.canvas, "pressed_key", None) == "SHIFT")
+        if (self.shift or shift_held) and self.layer == 0:
             m.append("shift")
         return m
 
@@ -1144,6 +1145,7 @@ class TouchKeyboard(QWidget):
 
     def _on_enter(self):
         send_x11_key("Return", self._mods())
+        self._clear_oneshot_mods()
         if self.current_word_buf:
             self.swype_decoder.learn(self.prev_word, self.current_word_buf)
         self.prev_word = None
@@ -1317,6 +1319,10 @@ class TouchKeyboard(QWidget):
         self.move(0, y)
         self.show()
         self.raise_()
+        try:
+            VISIBLE_STATE_FILE.write_text("1", encoding="utf-8")
+        except OSError:
+            pass
         # Reserve bottom strut = actual nav + keyboard so active app RESIZES cleanly above the keyboard!
         set_keyboard_dock_strut(int(self.winId()), self.nav_height + kh, sw)
         # Ensure active window is atomically maximized so XFWM4 shrinks it above the keyboard immediately!
@@ -1379,6 +1385,10 @@ class TouchKeyboard(QWidget):
             pass
 
     def hide_keyboard(self):
+        try:
+            VISIBLE_STATE_FILE.write_text("0", encoding="utf-8")
+        except OSError:
+            pass
         if self.isVisible():
             sw, _ = self._screen_size()
             set_keyboard_dock_strut(int(self.winId()), 0, sw)

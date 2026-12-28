@@ -13,6 +13,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -202,6 +203,7 @@ def compute_dynamic_app_scale(exe_name: str, screen_w: int) -> Optional[float]:
 
 def launch_command(cmd_str: str, in_terminal: bool = False) -> None:
     env = engine.get_xfce_dbus_env()
+    env.pop("LD_PRELOAD", None)
     env.setdefault("XDG_RUNTIME_DIR", "/tmp")
     # Load unified Touch Desktop DPI/scaling vars so launched Qt/GTK apps scale cleanly
     env_sh = Path.home() / ".config" / "touch-desktop" / "env.sh"
@@ -221,15 +223,33 @@ def launch_command(cmd_str: str, in_terminal: bool = False) -> None:
     if not parts:
         return
 
+    in_proot = os.path.exists("/etc/debian_version")
+    exe_base = os.path.basename(parts[0])
+    # Wrappers in TERMUX_BIN that intentionally run directly inside PRoot
+    proot_aware_wrappers = {"hyperbolic-pi"}
+
+    # Terminal apps MUST run on native Termux host via arun so the shell is never
+    # trapped in PRoot with broken TracerPid + Termux LD_PRELOAD.
+    if in_terminal:
+        tbin = str(TERMUX_BIN / "xfce4-terminal") if (TERMUX_BIN / "xfce4-terminal").exists() else "xfce4-terminal"
+        term_cmd = cmd_str
+        if in_proot and exe_base != "pdrun" and not (TERMUX_BIN / exe_base).exists():
+            if os.path.exists(f"/usr/bin/{exe_base}") or os.path.exists(f"/usr/local/bin/{exe_base}") or os.path.isabs(parts[0]):
+                term_cmd = f"/data/data/com.termux/files/usr/bin/pdrun {cmd_str}"
+        engine.launch_on_termux_host([tbin, "--disable-server", "-e", term_cmd])
+        return
+
+    # Termux-host-only management commands always go straight to the Termux host tunnel
+    if in_proot and exe_base in ("gui", "tx11start", "tx11stop", "termux-x11", "debian"):
+        target = str(TERMUX_BIN / exe_base) if (TERMUX_BIN / exe_base).exists() else parts[0]
+        engine.launch_on_termux_host([target] + parts[1:])
+        return
+
     # If running inside Debian PRoot, strip `pdrun` wrapper (pdrun refuses to run under PRoot!)
     # and attach the Freedreno/OpenGL 4.6 GPU environment so OrcaSlicer/PrusaSlicer launch cleanly!
-    exe_base = os.path.basename(parts[0])
-    if exe_base in ("gui", "tx11start", "tx11stop", "termux-x11") and os.path.exists("/usr/bin/python3"):
-        arun_bin = shutil.which("arun") or str(Path.home() / ".local" / "bin" / "arun")
-        if os.path.exists(arun_bin):
-            parts = [arun_bin] + parts
-            exe_base = os.path.basename(parts[0])
-    if exe_base == "pdrun" and os.path.exists("/usr/bin/python3"):
+    is_debian_app = False
+    if exe_base == "pdrun" and in_proot:
+        is_debian_app = True
         parts = parts[1:]
         while parts and parts[0] in ("--root", "--nogpu"):
             parts = parts[1:]
@@ -260,16 +280,14 @@ def launch_command(cmd_str: str, in_terminal: bool = False) -> None:
             if not parts:
                 return
 
-    if in_terminal:
-        tbin = str(TERMUX_BIN / "xfce4-terminal") if (TERMUX_BIN / "xfce4-terminal").exists() else "xfce4-terminal"
-        parts = [tbin, "-e", cmd_str]
-    else:
-        exe = parts[0]
-        if not os.path.isabs(exe):
-            if os.path.exists(f"/usr/bin/{exe}"):
-                parts[0] = f"/usr/bin/{exe}"
-            elif (TERMUX_BIN / exe).exists():
-                parts[0] = str(TERMUX_BIN / exe)
+    exe = parts[0]
+    if not os.path.isabs(exe):
+        if os.path.exists(f"/usr/bin/{exe}"):
+            parts[0] = f"/usr/bin/{exe}"
+        elif os.path.exists(f"/usr/local/bin/{exe}"):
+            parts[0] = f"/usr/local/bin/{exe}"
+        elif (TERMUX_BIN / exe).exists():
+            parts[0] = str(TERMUX_BIN / exe)
 
     # Apply dynamic per-app DPI scaling so heavy CAD/slicer apps (OrcaSlicer, PrusaSlicer, GIMP) maximize edge-to-edge!
     try:
@@ -277,12 +295,24 @@ def launch_command(cmd_str: str, in_terminal: bool = False) -> None:
         sw = scr.geometry().width() if scr else 1080
     except Exception:
         sw = 1080
+    scale_env: Dict[str, str] = {}
     dyn_scale = compute_dynamic_app_scale(parts[0], sw)
     if dyn_scale is not None:
-        env["GDK_SCALE"] = "1"
-        env["GDK_DPI_SCALE"] = str(dyn_scale)
-        env["QT_SCALE_FACTOR"] = str(dyn_scale)
-        env["QT_FONT_DPI"] = str(max(64, int(round(96 * dyn_scale))))
+        scale_env = {
+            "GDK_SCALE": "1",
+            "GDK_DPI_SCALE": str(dyn_scale),
+            "QT_SCALE_FACTOR": str(dyn_scale),
+            "QT_FONT_DPI": str(max(64, int(round(96 * dyn_scale)))),
+        }
+        env.update(scale_env)
+
+    # Any native Termux binary (xfce4-terminal, thunar, firefox, mousepad, etc.)
+    # MUST run on the native Termux host via arun — never trapped inside PRoot!
+    resolved_base = os.path.basename(parts[0])
+    is_termux_bin = parts[0].startswith(str(TERMUX_BIN) + "/") and resolved_base not in proot_aware_wrappers
+    if in_proot and not is_debian_app and is_termux_bin:
+        engine.launch_on_termux_host(parts, extra_env=scale_env or None)
+        return
 
     try:
         subprocess.Popen(parts, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
@@ -504,9 +534,10 @@ class EdgeSwipeRevealStrip(QWidget):
 def x11_activate_window(wid_hex: str) -> None:
     env = dict(os.environ)
     env.setdefault("DISPLAY", ":0.0")
+    wid = _wid_dec(wid_hex)
     try:
-        subprocess.run([XDOTOOL, "windowactivate", wid_hex], env=env, capture_output=True, timeout=1.5)
-        subprocess.run([XDOTOOL, "windowraise", wid_hex], env=env, capture_output=True, timeout=1.2)
+        subprocess.run([XDOTOOL, "windowactivate", wid], env=env, capture_output=True, timeout=1.5)
+        subprocess.run([XDOTOOL, "windowraise", wid], env=env, capture_output=True, timeout=1.2)
     except Exception:
         pass
 
@@ -514,8 +545,9 @@ def x11_activate_window(wid_hex: str) -> None:
 def x11_minimize_window(wid_hex: str) -> None:
     env = dict(os.environ)
     env.setdefault("DISPLAY", ":0.0")
+    wid = _wid_dec(wid_hex)
     try:
-        subprocess.run([XDOTOOL, "windowminimize", wid_hex], env=env, capture_output=True, timeout=1.2)
+        subprocess.run([XDOTOOL, "windowminimize", wid], env=env, capture_output=True, timeout=1.2)
     except Exception:
         pass
 
@@ -941,13 +973,270 @@ def set_dock_strut(win_id: int, bottom_h: int, screen_w: int) -> None:
         pass
 
 
+def set_home_below_layer(win_id: int) -> None:
+    """Pin AndroidHome as the permanent bottom desktop canvas (above xfdesktop, strictly below normal apps)."""
+    import ctypes
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x11.XInternAtom.restype = ctypes.c_ulong
+        x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        x11.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+        x11.XFlush.argtypes = [ctypes.c_void_p]
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+        class _XCM(ctypes.Structure):
+            _fields_ = [
+                ("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("window", ctypes.c_ulong), ("message_type", ctypes.c_ulong),
+                ("format", ctypes.c_int), ("data", ctypes.c_long * 5),
+            ]
+
+        disp_name = os.environ.get("DISPLAY", ":0.0").encode()
+        dpy = x11.XOpenDisplay(disp_name)
+        if not dpy:
+            return
+        root = x11.XDefaultRootWindow(dpy)
+        a_st = x11.XInternAtom(dpy, b"_NET_WM_STATE", 0)
+        for pair in (
+            (b"_NET_WM_STATE_BELOW", b"_NET_WM_STATE_STICKY"),
+            (b"_NET_WM_STATE_SKIP_TASKBAR", b"_NET_WM_STATE_SKIP_PAGER"),
+        ):
+            ev = _XCM()
+            ev.type = 33
+            ev.window = int(win_id)
+            ev.message_type = a_st
+            ev.format = 32
+            ev.data[0] = 1  # _NET_WM_STATE_ADD
+            ev.data[1] = x11.XInternAtom(dpy, pair[0], 0)
+            ev.data[2] = x11.XInternAtom(dpy, pair[1], 0)
+            ev.data[3] = 2
+            x11.XSendEvent(dpy, root, 0, (1 << 20) | (1 << 19), ctypes.byref(ev))
+        x11.XFlush(dpy)
+        x11.XCloseDisplay(dpy)
+    except Exception:
+        pass
+
+
+class AndroidStatusPoller(QThread):
+    """Background poller for live Android battery % and LTE/5G signal bars (never blocks Qt UI)."""
+
+    status_updated = pyqtSignal(dict)
+
+    def __init__(self, parent=None, interval_sec: float = 10.0):
+        super().__init__(parent)
+        self._interval = interval_sec
+        self._running = True
+        self._wake = False
+
+    def trigger_refresh(self):
+        self._wake = True
+
+    def stop(self):
+        self._running = False
+        self._wake = True
+
+    def run(self):
+        while self._running:
+            self._wake = False
+            try:
+                st = android_bridge.get_android_status()
+                if self._running:
+                    self.status_updated.emit(st)
+            except Exception:
+                pass
+            deadline = time.monotonic() + self._interval
+            while self._running and not self._wake and time.monotonic() < deadline:
+                time.sleep(0.25)
+
+
+class AndroidStatusPill(QWidget):
+    """Crisp Android-style top-right status cluster: LTE/5G signal bars + Battery icon & percentage."""
+
+    tapped = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._status: Dict[str, object] = {
+            "battery_pct": -1,
+            "charging": False,
+            "net_type": "LTE",
+            "signal_bars": 0,
+            "carrier": "",
+            "wifi_connected": False,
+            "wifi_bars": 0,
+        }
+        self.setFixedHeight(36)
+        self.setMinimumWidth(148)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Tap to refresh signal & battery status")
+
+    def _compute_needed_width(self) -> int:
+        from PyQt6.QtGui import QFontMetrics
+        w = 11.0
+        if self._status.get("wifi_connected"):
+            w += 22.0
+        net = str(self._status.get("net_type") or "")
+        if net:
+            fm_net = QFontMetrics(QFont("Noto Sans", 8, QFont.Weight.Bold))
+            w += fm_net.horizontalAdvance(net) + 5.0
+        w += 4 * (3.2 + 2.2) + 8.0  # 4 signal bars + gap
+        w += 8.0                     # divider + gap
+        pct = int(self._status.get("battery_pct", -1))
+        pct_text = f"{pct}%" if pct >= 0 else "--%"
+        fm_pct = QFontMetrics(QFont("Noto Sans", 9, QFont.Weight.Bold))
+        w += fm_pct.horizontalAdvance(pct_text) + 5.0
+        w += 28.0                    # battery body (24) + nub (4)
+        w += 12.0                    # right padding
+        return int(round(w))
+
+    def update_status(self, status: Dict[str, object]):
+        self._status = dict(status or {})
+        carrier = str(self._status.get("carrier") or "")
+        net = str(self._status.get("net_type") or "")
+        pct = int(self._status.get("battery_pct", -1))
+        chg = bool(self._status.get("charging", False))
+        parts = []
+        if carrier or net:
+            parts.append(" ".join(p for p in (carrier, net) if p))
+        if pct >= 0:
+            parts.append(f"Battery {pct}%{' (Charging)' if chg else ''}")
+        self.setToolTip(" • ".join(parts) if parts else "Android Status")
+        self.setFixedWidth(self._compute_needed_width())
+        self.update()
+
+    def mouseReleaseEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self.tapped.emit()
+            ev.accept()
+            return
+        super().mouseReleaseEvent(ev)
+
+    def paintEvent(self, ev):
+        from PyQt6.QtCore import QPointF, QRectF
+        from PyQt6.QtGui import QPen, QPolygonF
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        p.setBrush(QColor(22, 28, 42, 232))
+        p.setPen(QPen(QColor("#2E3B56"), 1.0))
+        p.drawRoundedRect(rect, 13.0, 13.0)
+
+        x = 11.0
+        cy = self.height() / 2.0
+
+        # Optional Wi-Fi arc indicator when connected
+        if self._status.get("wifi_connected"):
+            wbars = int(self._status.get("wifi_bars", 3))
+            cx = x + 8.0
+            by = cy + 6.0
+            for idx, rad in enumerate((4.0, 7.5, 11.0)):
+                col = QColor("#60A5FA") if wbars >= (idx + 1) else QColor("#3B4761")
+                p.setPen(QPen(col, 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawArc(QRectF(cx - rad, by - rad, rad * 2, rad * 2), 45 * 16, 90 * 16)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#60A5FA") if wbars > 0 else QColor("#3B4761"))
+            p.drawEllipse(QRectF(cx - 1.4, by - 1.4, 2.8, 2.8))
+            x += 22.0
+
+        # Cellular network label (LTE / 5G / 3G)
+        net_type = str(self._status.get("net_type") or "")
+        bars = max(0, min(4, int(self._status.get("signal_bars", 0))))
+        if net_type:
+            p.setPen(QColor("#DCE6F8"))
+            f_net = QFont("Noto Sans", 8, QFont.Weight.Bold)
+            p.setFont(f_net)
+            fm_net = p.fontMetrics()
+            nw = fm_net.horizontalAdvance(net_type)
+            p.drawText(QRectF(x, 0, nw + 2, self.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, net_type)
+            x += nw + 5.0
+
+        # 4 ascending signal strength bars
+        bar_w = 3.2
+        bar_gap = 2.2
+        bar_heights = (5.0, 8.5, 12.0, 15.5)
+        base_y = cy + 7.5
+        p.setPen(Qt.PenStyle.NoPen)
+        for i, bh in enumerate(bar_heights):
+            active = (i < bars)
+            p.setBrush(QColor("#F2F6FF") if active else QColor("#3A4660"))
+            bx = x + i * (bar_w + bar_gap)
+            p.drawRoundedRect(QRectF(bx, base_y - bh, bar_w, bh), 1.3, 1.3)
+        x += len(bar_heights) * (bar_w + bar_gap) + 8.0
+
+        # Subtle vertical divider
+        p.setPen(QPen(QColor("#2F3B54"), 1.0))
+        p.drawLine(int(x), int(cy - 7), int(x), int(cy + 7))
+        x += 8.0
+
+        # Battery % text + vector battery icon
+        pct = int(self._status.get("battery_pct", -1))
+        charging = bool(self._status.get("charging", False))
+        if charging:
+            bat_col = QColor("#34D399")
+        elif 0 <= pct <= 15:
+            bat_col = QColor("#F87171")
+        elif 0 <= pct <= 30:
+            bat_col = QColor("#FBBF24")
+        else:
+            bat_col = QColor("#F2F6FF")
+
+        pct_text = f"{pct}%" if pct >= 0 else "--%"
+        p.setPen(bat_col)
+        f_pct = QFont("Noto Sans", 9, QFont.Weight.Bold)
+        p.setFont(f_pct)
+        fm_pct = p.fontMetrics()
+        pw = fm_pct.horizontalAdvance(pct_text)
+        p.drawText(QRectF(x, 0, pw + 2, self.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, pct_text)
+        x += pw + 5.0
+
+        # Vector battery body + terminal nub
+        bw, bh = 24.0, 13.0
+        by = cy - bh / 2.0
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor("#C8D4EA"), 1.5))
+        p.drawRoundedRect(QRectF(x, by, bw, bh), 3.0, 3.0)
+        # Positive nub on right
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#C8D4EA"))
+        p.drawRoundedRect(QRectF(x + bw + 1.2, cy - 3.0, 2.4, 6.0), 1.0, 1.0)
+        # Inner charge fill
+        if pct > 0:
+            fill_max = bw - 4.0
+            fill_w = max(2.2, fill_max * (min(100, pct) / 100.0))
+            p.setBrush(bat_col)
+            p.drawRoundedRect(QRectF(x + 2.0, by + 2.0, fill_w, bh - 4.0), 1.5, 1.5)
+        # Crisp lightning bolt when charging
+        if charging:
+            bolt = QPolygonF([
+                QPointF(x + bw * 0.56, by + 1.5),
+                QPointF(x + bw * 0.30, cy + 0.5),
+                QPointF(x + bw * 0.50, cy + 0.5),
+                QPointF(x + bw * 0.44, by + bh - 1.5),
+                QPointF(x + bw * 0.70, cy - 0.5),
+                QPointF(x + bw * 0.50, cy - 0.5),
+            ])
+            p.setBrush(QColor("#0B1018"))
+            p.setPen(QPen(QColor("#FFFFFF"), 0.8))
+            p.drawPolygon(bolt)
+        p.end()
+
+
 class HomeOverlay(QWidget):
     """
-    One UI / Android-Style Home Screen + Swipe-Up Anywhere App Drawer:
-      - Page 0 (Home Screen): Wallpaper-tinted One UI layout with Clock/Date widget,
-        featured 4-col squircle app shortcuts, pill search bar, swipe-up cue, and 5-icon pinned dock.
+    Persistent One UI / Android-Style Desktop Home Screen + Swipe-Up Anywhere App Drawer:
+      - Always mapped at the bottom desktop layer (_NET_WM_STATE_BELOW, full-bleed 0..sw x 0..sh)
+        so the bare XFCE desktop background is NEVER exposed behind/between apps.
+      - Page 0 (Home Screen): Clock/Date widget, featured 4-col squircle app shortcuts,
+        pill search bar, swipe-up cue, and 5-icon pinned dock.
       - Swipe UP from ANYWHERE on the Home Screen -> opens Page 1 (Full All-Apps Drawer with Linux/Android toggle).
-      - Pressing Home (○) ALWAYS returns cleanly to Page 0 (Home Screen) instead of alternating!
+      - Pressing Home (○) minimizes active apps and returns cleanly to Page 0 (Home Screen).
     """
 
     def __init__(self, shell):
@@ -956,21 +1245,20 @@ class HomeOverlay(QWidget):
         self.setWindowTitle("AndroidHome")
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowStaysOnBottomHint
         )
         self.all_apps = load_desktop_apps()
         self.show_android_apps = False
         self._swipe_start_y: Optional[float] = None
         self._in_drawer: bool = False
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(0)
+        self.root_layout = QVBoxLayout(self)
+        self.root_layout.setContentsMargins(0, 0, 0, 0)
+        self.root_layout.setSpacing(0)
 
         from PyQt6.QtWidgets import QStackedWidget
         self.pages = QStackedWidget()
-        root.addWidget(self.pages, 1)
+        self.root_layout.addWidget(self.pages, 1)
 
         self.pages.addWidget(self._build_home_page())
         self.pages.addWidget(self._build_drawer_page())
@@ -985,10 +1273,10 @@ class HomeOverlay(QWidget):
         page = QWidget()
         page.setObjectName("OneUIHome")
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(16, 22, 16, 14)
-        lay.setSpacing(14)
+        lay.setContentsMargins(16, 16, 16, 14)
+        lay.setSpacing(12)
 
-        # Top One UI Clock / Date Widget + Desktop Mode pill
+        # Top One UI Clock / Date Widget + Desktop Mode pill (LTE/Battery lives in the Top Bar!)
         hdr = QHBoxLayout()
         clk_col = QVBoxLayout()
         clk_col.setSpacing(2)
@@ -1003,7 +1291,7 @@ class HomeOverlay(QWidget):
 
         btn_desk = QPushButton("🖥 Desktop")
         btn_desk.setObjectName("ModePill")
-        btn_desk.setMinimumHeight(40)
+        btn_desk.setMinimumHeight(36)
         btn_desk.clicked.connect(self.shell.switch_to_desktop_mode)
         hdr.addWidget(btn_desk, 0, Qt.AlignmentFlag.AlignTop)
         lay.addLayout(hdr)
@@ -1012,15 +1300,40 @@ class HomeOverlay(QWidget):
         self.home_grid_host = QWidget()
         self.home_grid = QGridLayout(self.home_grid_host)
         self.home_grid.setSpacing(12)
-        self.home_grid.setContentsMargins(0, 6, 0, 6)
+        self.home_grid.setContentsMargins(0, 4, 0, 4)
         lay.addWidget(self.home_grid_host)
 
         # Middle One UI Pill Search Bar (tapping opens App Drawer search!)
-        search_pill = QPushButton("🔍   Search Linux & Android apps…")
+        search_pill = QPushButton("🔍   Search Linux && Android apps…")
         search_pill.setObjectName("HomeSearchPill")
-        search_pill.setMinimumHeight(48)
+        search_pill.setMinimumHeight(46)
         search_pill.clicked.connect(lambda: self.open_drawer(focus_search=True))
         lay.addWidget(search_pill)
+
+        # Quick Android Apps section right on the Home Screen (1-tap launch + All Android drawer button)
+        android_card = QFrame()
+        android_card.setObjectName("FavDock")
+        ac_lay = QVBoxLayout(android_card)
+        ac_lay.setContentsMargins(10, 8, 10, 8)
+        ac_lay.setSpacing(6)
+        ac_hdr = QHBoxLayout()
+        ac_hdr.setContentsMargins(4, 0, 2, 0)
+        ac_title = QLabel("Android Apps")
+        ac_title.setObjectName("HomeDate")
+        ac_hdr.addWidget(ac_title)
+        ac_hdr.addStretch()
+        btn_all_android = QPushButton("All Android ▸")
+        btn_all_android.setObjectName("ModePill")
+        btn_all_android.setMinimumHeight(30)
+        btn_all_android.clicked.connect(lambda: self.open_drawer(focus_search=False, android_tab=True))
+        ac_hdr.addWidget(btn_all_android)
+        ac_lay.addLayout(ac_hdr)
+
+        self.android_quick_row = QHBoxLayout()
+        self.android_quick_row.setContentsMargins(0, 0, 0, 0)
+        self.android_quick_row.setSpacing(4)
+        ac_lay.addLayout(self.android_quick_row)
+        lay.addWidget(android_card)
 
         lay.addStretch(1)
 
@@ -1154,13 +1467,38 @@ class HomeOverlay(QWidget):
             tb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             tb.clicked.connect(lambda checked, c=app["exec"], t=app["terminal"]: self._open_app(c, t))
             self.home_grid.addWidget(tb, idx // 4, idx % 4)
+        self._populate_home_android_quick()
+
+    def _populate_home_android_quick(self):
+        while self.android_quick_row.count():
+            item = self.android_quick_row.takeAt(0)
+            w = item.widget()
+            if w:
+                w.deleteLater()
+        for app in android_bridge.get_quick_android_apps():
+            tb = QToolButton()
+            tb.setObjectName("AppTile")
+            tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            label = app["name"][:10] + "…" if len(app["name"]) > 11 else app["name"]
+            tb.setText(label)
+            tb.setIcon(_make_letter_icon(app["name"], android_bridge.app_badge_color(app["package"])))
+            tb.setIconSize(QSize(38, 38))
+            tb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            tb.setMinimumHeight(68)
+            tb.clicked.connect(
+                lambda checked, pkg=app["package"], nm=app["name"], act=app.get("activity", ""): self._open_android_app(pkg, nm, act)
+            )
+            self.android_quick_row.addWidget(tb)
 
     def show_home_page(self):
         self._in_drawer = False
         self.pages.setCurrentIndex(0)
 
-    def open_drawer(self, focus_search: bool = False):
+    def open_drawer(self, focus_search: bool = False, android_tab: bool = False):
         self._in_drawer = True
+        self.show_android_apps = bool(android_tab)
+        self.btn_android_tab.setChecked(self.show_android_apps)
+        self.btn_android_tab.setText("Linux" if self.show_android_apps else "Android")
         self.search.clear()
         self._populate_grid()
         self.pages.setCurrentIndex(1)
@@ -1213,14 +1551,17 @@ class HomeOverlay(QWidget):
         q = query.strip().lower()
         cols = 4
         if self.show_android_apps:
-            a_apps = [a for a in android_bridge.get_android_apps() if (not q or q in a["name"].lower())]
+            a_apps = [
+                a for a in android_bridge.get_android_apps()
+                if (not q or q in a["name"].lower() or q in a["package"].lower())
+            ]
             for idx, app in enumerate(a_apps):
                 tb = QToolButton()
                 tb.setObjectName("AppTile")
                 tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
                 label = app["name"][:12] + "…" if len(app["name"]) > 13 else app["name"]
                 tb.setText(label)
-                tb.setIcon(_make_letter_icon(app["name"], "#2EB872"))
+                tb.setIcon(_make_letter_icon(app["name"], android_bridge.app_badge_color(app["package"])))
                 tb.setIconSize(QSize(42, 42))
                 tb.setMinimumHeight(82)
                 tb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -1231,7 +1572,8 @@ class HomeOverlay(QWidget):
             return
 
         filtered = [a for a in self.all_apps if (not q or q in a["name"].lower())]
-        for idx, app in enumerate(filtered):
+        tile_idx = 0
+        for app in filtered:
             tb = QToolButton()
             tb.setObjectName("AppTile")
             tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
@@ -1244,25 +1586,134 @@ class HomeOverlay(QWidget):
             tb.setMinimumHeight(82)
             tb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             tb.clicked.connect(lambda checked, c=app["exec"], t=app["terminal"]: self._open_app(c, t))
-            self.grid.addWidget(tb, idx // cols, idx % cols)
+            self.grid.addWidget(tb, tile_idx // cols, tile_idx % cols)
+            tile_idx += 1
+
+        # Unified search: when typing a query on the Linux tab, also include matching Android apps!
+        if q:
+            a_matches = [
+                a for a in android_bridge.get_android_apps()
+                if (q in a["name"].lower() or q in a["package"].lower())
+            ][:24]
+            for app in a_matches:
+                tb = QToolButton()
+                tb.setObjectName("AppTile")
+                tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+                label = app["name"][:12] + "…" if len(app["name"]) > 13 else app["name"]
+                tb.setText(label)
+                tb.setIcon(_make_letter_icon(app["name"], android_bridge.app_badge_color(app["package"])))
+                tb.setIconSize(QSize(42, 42))
+                tb.setMinimumHeight(82)
+                tb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                tb.clicked.connect(
+                    lambda checked, pkg=app["package"], nm=app["name"], act=app.get("activity", ""): self._open_android_app(pkg, nm, act)
+                )
+                self.grid.addWidget(tb, tile_idx // cols, tile_idx % cols)
+                tile_idx += 1
+
+    def _find_minimized_matching_window(self, cmd: str) -> Optional[str]:
+        """If a matching app window is already running & minimized, return its X11 window ID so we restore it."""
+        try:
+            parts = shlex.split(cmd)
+        except Exception:
+            parts = [cmd]
+        tokens = []
+        for p in parts:
+            b = os.path.basename(p).lower()
+            if b in ("env", "pdrun", "--root", "--nogpu", "bash", "sh", "python3"):
+                continue
+            if "=" in p and not p.startswith("/"):
+                continue
+            tokens.append(b)
+            break
+        if not tokens:
+            return None
+        needle = tokens[0].replace(".py", "")
+        alias_map = {
+            "hyperbolic-pi": ("hyperbolic", "native_trainer_desktop", "pi-harness"),
+            "touch-settings": ("control_center", "touch desktop"),
+            "touch-keyboard-settings": ("keyboard_settings", "keyboard settings"),
+            "orca-slicer": ("orca", "orcaslicer"),
+            "prusa-slicer": ("prusa", "prusaslicer"),
+            "firefox": ("firefox",),
+            "xfce4-terminal": ("xfce4-terminal",),
+            "thunar": ("thunar",),
+        }
+        keys = alias_map.get(needle, (needle,))
+        env = dict(os.environ)
+        env.setdefault("DISPLAY", ":0.0")
+        for w in get_open_windows():
+            hay = f"{w.get('class', '')} {w.get('title', '')}".lower()
+            if not any(k in hay for k in keys):
+                continue
+            try:
+                st = subprocess.check_output(
+                    ["xprop", "-id", w["id"], "_NET_WM_STATE"],
+                    env=env, text=True, stderr=subprocess.DEVNULL, timeout=0.5,
+                ).lower()
+                if "_net_wm_state_hidden" in st:
+                    return w["id"]
+            except Exception:
+                continue
+        return None
 
     def _open_android_app(self, package: str, name: str, activity: str = ""):
-        self.hide()
+        # Keep HomeOverlay mapped as the permanent desktop canvas underneath!
+        if self._in_drawer:
+            QTimer.singleShot(350, self.show_home_page)
         android_bridge.launch_android_app(package, name, activity)
 
     def _open_app(self, cmd: str, in_term: bool):
-        self.hide()
+        # Keep HomeOverlay mapped as the permanent desktop canvas underneath — zero flash of XFCE desktop!
+        try:
+            Path("/tmp/touch-kbd-hide").write_text("1", encoding="utf-8")
+        except OSError:
+            pass
+        if self._in_drawer:
+            QTimer.singleShot(350, self.show_home_page)
+        existing_wid = None if in_term else self._find_minimized_matching_window(cmd)
+        if existing_wid:
+            x11_activate_window(existing_wid)
+            if not self.shell.is_freeform_spaces() and existing_wid not in self.shell.floating_bubbles:
+                QTimer.singleShot(80, lambda w=existing_wid: x11_maximize_window(w))
+            return
         launch_command(cmd, in_term)
 
-    def refresh_and_show(self, x: int, y: int, w: int, h: int):
+    def apply_screen_geometry(self, sw: int, sh: int, topbar_h: int, nav_h: int):
+        """Fill the exact area between topbar and navbar so zero xfdesktop pixels peek through and nothing clips."""
+        env = dict(os.environ)
+        env.setdefault("DISPLAY", ":0.0")
+        wa = _get_workarea(env)
+        top_y = max(0, topbar_h)
+        if wa is not None and 0 <= wa[1] <= 80:
+            top_y = max(top_y, wa[1])
+        h = max(240, sh - top_y - max(0, nav_h))
+        self.root_layout.setContentsMargins(0, 0, 0, 0)
+        if (self.x(), self.y(), self.width(), self.height()) != (0, top_y, sw, h):
+            self.setGeometry(0, top_y, sw, h)
+        if not self.isVisible():
+            self.show()
+        set_home_below_layer(int(self.winId()))
+
+    def refresh_and_show(self, sw: int, sh: int, topbar_h: int, nav_h: int, *, activate: bool = False):
+        self.shell._home_shown_at = time.monotonic()
         self.all_apps = load_desktop_apps()
         self._update_home_clock()
         self._populate_home_featured()
         self.show_home_page()
-        self.setGeometry(x, y, w, h)
-        self.show()
-        self.raise_()
-        self.activateWindow()
+        self.apply_screen_geometry(sw, sh, topbar_h, nav_h)
+        if activate:
+            self.activateWindow()
+
+    def closeEvent(self, ev):
+        if getattr(self.shell, "_quitting", False):
+            try:
+                self._status_poller.stop()
+            except Exception:
+                pass
+            super().closeEvent(ev)
+        else:
+            ev.ignore()
 
 
 def get_window_geometry(wid_hex: str) -> Optional[Tuple[int, int, int, int]]:
@@ -1292,6 +1743,56 @@ def get_active_window_hex() -> Optional[str]:
     except Exception:
         pass
     return None
+
+
+def has_visible_app_window() -> bool:
+    """Return True if at least one normal (non-shell, non-desktop, non-minimized) app window is visible."""
+    env = dict(os.environ)
+    env.setdefault("DISPLAY", ":0.0")
+    try:
+        out = subprocess.check_output(
+            ["xprop", "-root", "_NET_CLIENT_LIST"],
+            env=env,
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+        )
+    except Exception:
+        return True  # Fail safe: assume app visible on X11 query error
+    wids = re.findall(r"0x[0-9a-fA-F]+", out)
+    if not wids:
+        return False
+    skip_types = (
+        "_net_wm_window_type_dock",
+        "_net_wm_window_type_desktop",
+        "_net_wm_window_type_utility",
+        "_net_wm_window_type_menu",
+        "_net_wm_window_type_popup_menu",
+        "_net_wm_window_type_dropdown_menu",
+        "_net_wm_window_type_tooltip",
+        "_net_wm_window_type_notification",
+        "_net_wm_window_type_splash",
+    )
+    skip_classes = ("xfce4-panel", "xfdesktop", "android_shell.py", "touch_keyboard.py")
+    for w in wids:
+        try:
+            props = subprocess.check_output(
+                ["xprop", "-id", w, "WM_CLASS", "_NET_WM_WINDOW_TYPE", "_NET_WM_STATE"],
+                env=env,
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=0.5,
+            ).lower()
+        except Exception:
+            continue
+        if "_net_wm_state_hidden" in props:
+            continue
+        if any(t in props for t in skip_types):
+            continue
+        if any(c in props for c in skip_classes):
+            continue
+        return True
+    return False
 
 
 def capture_window_pixmap(wid_hex: str) -> Optional[QPixmap]:
@@ -1809,6 +2310,7 @@ class RecentsOverlay(QWidget):
                 self.shell.enter_split_screen(first, wid)
                 return
             self._cancel_split_pick()
+        self.shell._suppress_auto_home_until = time.monotonic() + 1.5
         self.hide()
         need_max = False
         if not self.shell.is_freeform_spaces() and wid not in self.shell.floating_bubbles:
@@ -1978,6 +2480,56 @@ class AndroidContextPill(QWidget):
         self._auto_hide.start()
 
 
+class TopBarStatusWindow(QWidget):
+    """Persistent top-bar LTE/signal + battery status pill docked cleanly inside the top panel next to tray icons."""
+
+    def __init__(self, shell):
+        super().__init__()
+        self.shell = shell
+        self.setWindowTitle("AndroidTopStatus")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.X11BypassWindowManagerHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.pill = AndroidStatusPill(self)
+        self.pill.setFixedHeight(32)
+        lay.addWidget(self.pill)
+
+        self.poller = AndroidStatusPoller(self, interval_sec=10.0)
+        self.poller.status_updated.connect(self._on_status_updated)
+        self.pill.tapped.connect(self.poller.trigger_refresh)
+        self.poller.start()
+
+    def _on_status_updated(self, status: Dict[str, object]):
+        self.pill.update_status(status)
+        self.reposition()
+
+    def reposition(self):
+        sw, _ = self.shell._screen_rect()
+        top_h = max(34, int(self.shell.topbar_height))
+        pw = max(140, self.pill.width())
+        ph = min(34, top_h - 4)
+        self.pill.setFixedHeight(ph)
+        self.setFixedSize(pw, ph)
+        # Dock cleanly inside the top bar just to the left of the (H)/clipboard/sound/notif tray icons!
+        tray_reserve = 285 if sw >= 640 else 235
+        x = max(112, sw - tray_reserve - pw - 6)
+        y = max(0, (top_h - ph) // 2)
+        self.move(x, y)
+        if not self.shell.immersive_fullscreen:
+            self.show()
+            self.raise_()
+        else:
+            self.hide()
+
+
 class AndroidShell(QWidget):
     """Persistent Bottom 3-Button Android Navigation Bar."""
 
@@ -1997,6 +2549,7 @@ class AndroidShell(QWidget):
 
         self.home_overlay = HomeOverlay(self)
         self.recents_overlay = RecentsOverlay(self)
+        self.top_status_win = TopBarStatusWindow(self)
         self.context_pill = AndroidContextPill(self)
         self.edge_sensor = EdgeSwipeRevealStrip(self._reveal_immersive_nav)
         self.immersive_fullscreen = False
@@ -2046,6 +2599,7 @@ class AndroidShell(QWidget):
         lay.addWidget(self.btn_back, 1)
         lay.addWidget(self.btn_kbd, 0)
 
+        self._quitting = False
         self._last_screen_size: Tuple[int, int] = (0, 0)
         self.preview_cache: Dict[str, QPixmap] = {}
         self._last_disk_save: Dict[str, float] = {}
@@ -2059,6 +2613,14 @@ class AndroidShell(QWidget):
         self._apply_styles()
         self._reposition()
 
+        # Mount HomeOverlay immediately as the permanent desktop-layer Home Screen (never expose XFCE desktop!)
+        sw0, sh0 = self._screen_rect()
+        self.home_overlay.refresh_and_show(
+            sw0, sh0, self.topbar_height, self.nav_height,
+            activate=not has_visible_app_window(),
+        )
+        QTimer.singleShot(350, lambda: set_home_below_layer(int(self.home_overlay.winId())))
+
         # Watch for screen resize/rotation/IME height change (fast 300ms + live geometryChanged signal)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._reposition)
@@ -2069,6 +2631,8 @@ class AndroidShell(QWidget):
 
         # Watch for active main windows (fast 500ms) to enforce fullscreen on main app windows only
         self._last_snap_ts: float = 0.0
+        self._suppress_auto_home_until: float = 0.0
+        self._home_shown_at: float = 0.0
         self.snap_timer = QTimer(self)
         self.snap_timer.timeout.connect(self._snapshot_active_window)
         self.snap_timer.start(500)
@@ -2080,11 +2644,31 @@ class AndroidShell(QWidget):
         except Exception:
             return False
 
+    def _is_home_foreground(self) -> bool:
+        """True when no normal app window is visible over the persistent desktop Home Screen."""
+        return not has_visible_app_window()
+
+    def _ensure_home_desktop_mounted(self):
+        """Keep the persistent Home Screen desktop layer alive & pinned below normal apps in Phone Mode."""
+        if self._quitting:
+            return
+        try:
+            if engine.load_config().get("ui_mode", "phone") == "desktop":
+                return
+        except Exception:
+            pass
+        sw, sh = self._screen_rect()
+        if not self.home_overlay.isVisible():
+            self.home_overlay.apply_screen_geometry(sw, sh, self.topbar_height, self.nav_height)
+
     def _snapshot_active_window(self):
-        if self.home_overlay.isVisible() or self.recents_overlay.isVisible():
+        self._ensure_home_desktop_mounted()
+        if self.recents_overlay.isVisible():
             return
         wid = get_active_window_hex()
         if not wid:
+            if self.immersive_fullscreen and not has_visible_app_window():
+                self._exit_immersive_mode()
             return
         # Inspect window type, state, and WM_TRANSIENT_FOR so we NEVER force in-app popups/dialogs fullscreen
         try:
@@ -2108,10 +2692,13 @@ class AndroidShell(QWidget):
                 "_net_wm_window_type_notification",
                 "_net_wm_window_type_splash",
             )
-            if any(t in props for t in skip_types):
+            if any(t in props for t in skip_types) or any(k in props for k in ("xfce4-panel", "xfdesktop", "android_shell.py", "touch_keyboard.py")):
+                if self.immersive_fullscreen and not has_visible_app_window():
+                    self._exit_immersive_mode()
                 return
-            if any(k in props for k in ("xfce4-panel", "xfdesktop", "android_shell.py", "touch_keyboard.py")):
-                return
+            # A real app is active on top of Home -> silently reset App Drawer back to Home Page 0
+            if self.home_overlay._in_drawer:
+                self.home_overlay.show_home_page()
             # WM_TRANSIENT_FOR means this is a child popup/modal belonging to a parent app -> leave its size alone!
             is_transient = "wm_transient_for(window)" in props
             is_app_fullscreen = "_net_wm_state_fullscreen" in props
@@ -2404,6 +2991,7 @@ class AndroidShell(QWidget):
                 self._publish_metrics(sw, sh)
                 self.edge_sensor.setGeometry(0, sh - 16, sw, 16)
                 self.edge_sensor.raise_()
+            self.top_status_win.hide()
             return
 
         drifted = (self.y() != target_y) or (self.x() != 0) or (self.width() != sw) or (self.height() != self.nav_height)
@@ -2414,6 +3002,7 @@ class AndroidShell(QWidget):
             self.move(0, target_y)
             self.show()
             self.raise_()
+            self.top_status_win.reposition()
             if size_changed or kbd_just_closed:
                 set_dock_strut(int(self.winId()), self.nav_height, sw)
                 self._enforced_fullscreen_state.clear()
@@ -2423,14 +3012,23 @@ class AndroidShell(QWidget):
                     # Re-fit the active main window cleanly after rotation or keyboard close (zero squish!)
                     awid = get_active_window_hex()
                     if awid and awid not in self.floating_bubbles:
-                        x11_refit_maximized_window(awid)
-            if self.home_overlay.isVisible():
-                self.home_overlay.setGeometry(0, self.topbar_height, sw, sh - self.topbar_height - self.nav_height)
+                        try:
+                            env = dict(os.environ)
+                            env.setdefault("DISPLAY", ":0.0")
+                            p = subprocess.check_output(
+                                ["xprop", "-id", awid, "WM_CLASS", "_NET_WM_WINDOW_TYPE"],
+                                env=env, text=True, stderr=subprocess.DEVNULL, timeout=0.6,
+                            ).lower()
+                            if not any(k in p for k in ("xfce4-panel", "xfdesktop", "android_shell.py", "touch_keyboard.py", "_net_wm_window_type_dock", "_net_wm_window_type_desktop")):
+                                x11_refit_maximized_window(awid)
+                        except Exception:
+                            pass
+            self.home_overlay.apply_screen_geometry(sw, sh, self.topbar_height, self.nav_height)
             if self.recents_overlay.isVisible():
                 self.recents_overlay.setGeometry(0, self.topbar_height, sw, sh - self.topbar_height - self.nav_height)
 
     def _on_universal_long_press(self, gx: int, gy: int):
-        if self.home_overlay.isVisible() or self.recents_overlay.isVisible():
+        if self.recents_overlay.isVisible() or self._is_home_foreground():
             return
         self.context_pill.popup_at(gx, gy)
 
@@ -2445,25 +3043,61 @@ class AndroidShell(QWidget):
             self.recents_overlay.hide()
             return
         # Capture the currently active app cleanly BEFORE covering it with Recents!
+        # Keep HomeOverlay mounted underneath so closing Recents NEVER flashes the XFCE desktop!
         self._snapshot_active_window()
-        self.home_overlay.hide()
         sw, sh = self._screen_rect()
         self.recents_overlay.refresh_and_show(0, self.topbar_height, sw, sh - self.topbar_height - self.nav_height)
 
     def toggle_home(self):
-        # Home button ALWAYS goes to Home Screen (never toggles/alternates into app drawer!)
+        # True Android Home: hide overlays/keyboard, minimize any visible apps to reveal persistent Home desktop!
         self.recents_overlay.hide()
+        self.context_pill.hide()
+        try:
+            Path("/tmp/touch-kbd-hide").write_text("1", encoding="utf-8")
+        except OSError:
+            pass
+        if self.immersive_fullscreen:
+            self._exit_immersive_mode()
         sw, sh = self._screen_rect()
-        if self.home_overlay.isVisible() and self.home_overlay._in_drawer:
+        if has_visible_app_window():
+            self._snapshot_active_window()
+            if self.split_pair:
+                self.exit_split_screen()
+            for bubble in list(self.floating_bubbles.values()):
+                if not bubble.is_minimized:
+                    bubble.toggle_popup()
+            env = dict(os.environ)
+            env.setdefault("DISPLAY", ":0.0")
+            for w in get_open_windows():
+                try:
+                    st = subprocess.check_output(
+                        ["xprop", "-id", w["id"], "_NET_WM_STATE"],
+                        env=env, text=True, stderr=subprocess.DEVNULL, timeout=0.5,
+                    ).lower()
+                    if "_net_wm_state_hidden" not in st:
+                        x11_minimize_window(w["id"])
+                except Exception:
+                    x11_minimize_window(w["id"])
+            self.home_overlay.refresh_and_show(sw, sh, self.topbar_height, self.nav_height, activate=True)
+            return
+        if self.home_overlay._in_drawer:
             self.home_overlay.show_home_page()
             return
-        self.home_overlay.refresh_and_show(0, self.topbar_height, sw, sh - self.topbar_height - self.nav_height)
+        self.home_overlay.refresh_and_show(sw, sh, self.topbar_height, self.nav_height, activate=True)
 
     def do_back(self):
+        # Just like Android: if the Touch Keyboard is open, Back (◁) closes the keyboard first!
+        try:
+            vis_file = Path("/tmp/touch-kbd-visible")
+            if vis_file.exists() and vis_file.read_text(encoding="utf-8").strip() == "1":
+                Path("/tmp/touch-kbd-hide").write_text("1", encoding="utf-8")
+                return
+        except OSError:
+            pass
         if self.recents_overlay.isVisible():
             self.recents_overlay.hide()
             return
-        if self.home_overlay.isVisible():
+        if self._is_home_foreground():
             if self.home_overlay._in_drawer:
                 self.home_overlay.show_home_page()
             return
@@ -2473,7 +3107,11 @@ class AndroidShell(QWidget):
         try:
             wid = subprocess.check_output([XDOTOOL, "getactivewindow"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.5).strip()
             props = subprocess.check_output(["xprop", "-id", wid, "WM_CLASS", "_NET_WM_WINDOW_TYPE"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.5).lower()
-            # Never blast Escape into Hyperbolic Harness main window (it can hide the active chat!)
+            # Never blast Escape into AndroidHome or Hyperbolic Harness main window
+            if any(k in props for k in ("android_shell.py", "xfdesktop", "xfce4-panel")):
+                if self.home_overlay._in_drawer:
+                    self.home_overlay.show_home_page()
+                return
             if any(k in props for k in ("native_trainer_desktop", "pi-harness", "hyperbolic")) and "_net_wm_window_type_dialog" not in props:
                 return
             if any(k in props for k in ("firefox", "chromium", "chrome", "thunar", "nautilus", "code")):
@@ -2484,6 +3122,7 @@ class AndroidShell(QWidget):
             pass
 
     def switch_to_desktop_mode(self):
+        self._quitting = True
         self.home_overlay.hide()
         self.recents_overlay.hide()
         subprocess.Popen(
