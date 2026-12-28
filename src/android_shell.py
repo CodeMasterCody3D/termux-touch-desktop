@@ -2506,7 +2506,16 @@ class UniversalLongPressWatcher(QThread):
                     fired = True  # It's a drag/scroll, not a long-press
                 elif (now - down_ts) >= 0.52:
                     sh = self.screen_h_fn()
-                    if 40 < down_y < (sh - self.nav_h - 10):
+                    max_y = sh - self.nav_h - 10
+                    try:
+                        vf = Path("/tmp/touch-kbd-visible")
+                        if vf.exists():
+                            parts = vf.read_text(encoding="utf-8").strip().split()
+                            if parts and parts[0] == "1" and len(parts) >= 2:
+                                max_y = min(max_y, int(parts[1]) - 6)
+                    except Exception:
+                        pass
+                    if 40 < down_y < max_y:
                         fired = True
                         self.long_pressed.emit(down_x, down_y)
             was_down = down
@@ -3192,7 +3201,7 @@ class AndroidShell(QWidget):
         # Just like Android: if the Touch Keyboard is open, Back (◁) closes the keyboard first!
         try:
             vis_file = Path("/tmp/touch-kbd-visible")
-            if vis_file.exists() and vis_file.read_text(encoding="utf-8").strip() == "1":
+            if vis_file.exists() and vis_file.read_text(encoding="utf-8").strip().startswith("1"):
                 Path("/tmp/touch-kbd-hide").write_text("1", encoding="utf-8")
                 return
         except OSError:

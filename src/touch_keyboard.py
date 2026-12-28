@@ -236,12 +236,18 @@ class FastX11Injector:
         return kc
 
     def _tap_keycode(self, kc: int, mod_kcs: List[int]) -> None:
-        for m in mod_kcs:
-            self.xtst.XTestFakeKeyEvent(self.dpy, m, 1, 0)
+        if mod_kcs:
+            for m in mod_kcs:
+                self.xtst.XTestFakeKeyEvent(self.dpy, m, 1, 0)
+            self.x11.XFlush(self.dpy)
+            time.sleep(0.008)
         self.xtst.XTestFakeKeyEvent(self.dpy, kc, 1, 0)
         self.xtst.XTestFakeKeyEvent(self.dpy, kc, 0, 0)
-        for m in reversed(mod_kcs):
-            self.xtst.XTestFakeKeyEvent(self.dpy, m, 0, 0)
+        if mod_kcs:
+            self.x11.XFlush(self.dpy)
+            time.sleep(0.004)
+            for m in reversed(mod_kcs):
+                self.xtst.XTestFakeKeyEvent(self.dpy, m, 0, 0)
 
     def send_key(self, keysym: str, modifiers: Optional[List[str]] = None) -> bool:
         if not self.ok:
@@ -847,7 +853,14 @@ class TouchKeyboard(QWidget):
         self.btn_emoji = self._make_key("😊", "SpecKey", cb=self._toggle_emoji)
         btn_space = SwypeSpaceBar(self._on_space, lambda direction: send_x11_key(direction, self._mods()))
         btn_dot = self._make_key(".", "Key", cb=lambda: self._emit_char("."))
-        btn_enter = self._make_key("↵", "EnterKey", cb=self._on_enter)
+        btn_enter = self._make_key("↵", "EnterKey")
+        self._enter_long_fired = False
+        self._enter_lp_timer = QTimer(self)
+        self._enter_lp_timer.setSingleShot(True)
+        self._enter_lp_timer.setInterval(320)
+        self._enter_lp_timer.timeout.connect(self._on_enter_long_press)
+        btn_enter.pressed.connect(self._on_enter_pressed)
+        btn_enter.released.connect(self._on_enter_released)
         self.bot_btns = [self.btn_sym, btn_comma, self.btn_emoji, btn_space, btn_dot, btn_enter]
         for b, stretch in [(self.btn_sym, 2), (btn_comma, 1), (self.btn_emoji, 1), (btn_space, 6), (btn_dot, 1), (btn_enter, 2)]:
             b.setMinimumHeight(56)
@@ -1143,6 +1156,28 @@ class TouchKeyboard(QWidget):
             self.current_word_buf = ""
         self._refresh_next_word_bar()
 
+    def _on_enter_pressed(self):
+        self._enter_long_fired = False
+        self._enter_lp_timer.start()
+
+    def _on_enter_long_press(self):
+        self._enter_long_fired = True
+        # Long-pressing Enter (↵) inserts a clean Shift+Return newline for paragraphs!
+        send_x11_key("Return", ["shift"])
+        self._clear_oneshot_mods()
+        if self.current_word_buf:
+            self.swype_decoder.learn(self.prev_word, self.current_word_buf)
+        self.prev_word = None
+        self.current_word_buf = ""
+        self._refresh_next_word_bar()
+
+    def _on_enter_released(self):
+        self._enter_lp_timer.stop()
+        if self._enter_long_fired:
+            self._enter_long_fired = False
+            return
+        self._on_enter()
+
     def _on_enter(self):
         send_x11_key("Return", self._mods())
         self._clear_oneshot_mods()
@@ -1320,7 +1355,7 @@ class TouchKeyboard(QWidget):
         self.show()
         self.raise_()
         try:
-            VISIBLE_STATE_FILE.write_text("1", encoding="utf-8")
+            VISIBLE_STATE_FILE.write_text(f"1 {y} {kh}", encoding="utf-8")
         except OSError:
             pass
         # Reserve bottom strut = actual nav + keyboard so active app RESIZES cleanly above the keyboard!
