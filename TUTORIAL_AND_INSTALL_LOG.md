@@ -29,10 +29,19 @@
 3. **Termux:X11 Recommended Settings**:
    - **Keyboard → Enforce char based input → OFF** (keeps Android keyboard autocorrect & suggestions working).
    - *(Optional)* **Settings → Accessibility → Installed apps → Termux:X11 → ON** (lets Termux:X11 intercept `Alt+Tab` / `Alt+F4` / `Meta` shortcuts without needing ADB).
-4. **Set Termux:X11 as Your Android Home Launcher (Zero Root!)**:
-   - Install `TouchDesktopHome.apk` (`/sdcard/Download/TouchDesktopHome.apk`, built from `android-launcher/`).
+4. **Set Termux:X11 as Your Android Home Launcher + Instant Keyboard/Taptic Bridge (Zero Root!)**:
+   - Install `TouchDesktopHome-v1.1.apk` (`/sdcard/Download/TouchDesktopHome-v1.1.apk`, 17 KB, v2+v3 signed, built from `android-launcher/`).
    - Android **Settings → Apps → Choose default apps → Home app → Touch Desktop Home**.
-   - *(Optional for live Android Recents inside Linux)*: **Settings → Apps → Special access → Usage data access → Touch Desktop Home → Allow**.
+   - Enable **Touch Desktop Keyboard & Taptic Bridge** (`TouchDesktopBridgeService`, localhost UDP `127.0.0.1:47291` — `"K"` opens Android keyboard via `GLOBAL_ACTION_BACK`, `"V"` fires native `VibrationEffect.EFFECT_TICK` taptic feedback) and optional **Usage data access**:
+     - **Via Wireless ADB (1-shot, works permanently even after leaving Wi-Fi)**:
+       ```bash
+       adb connect <PHONE_IP>:<PORT>
+       adb shell pm grant com.termux.x11 android.permission.WRITE_SECURE_SETTINGS
+       adb shell appops set dev.touchdesktop.launcher ACCESS_RESTRICTED_SETTINGS allow
+       adb shell appops set dev.touchdesktop.launcher GET_USAGE_STATS allow
+       # Append dev.touchdesktop.launcher/dev.touchdesktop.launcher.TouchDesktopBridgeService to enabled_accessibility_services
+       ```
+     - **Or manually in Android Settings**: **Apps → Touch Desktop Home → ⋮ → Allow restricted settings**, then **Accessibility → Installed apps → Touch Desktop Keyboard & Taptic Bridge → ON**, and **Special access → Usage data access → Touch Desktop Home → Allow**.
 
 ---
 
@@ -75,7 +84,9 @@
   - In-process `libXtst` (`XTestFakeKeyEvent`) sub-ms typing + `8ms` modifier settle for `Shift+Return` newlines + 320ms long-press `↵` newline.
   - Context-aware Swype glide-typing + adaptive next-word learning, 5-row Hacker's Keyboard, categorized Emoji picker, Spacebar cursor swipe, continuous buffered Mic (`termux-speech-to-text` with warmup indicator), zero-lag coalescing taptic vibration (`termux-vibrate -f -d 18`), and zero-ADB Android Keyboard mode toggle.
 - **Universal Non-Qt Scroll Shim**: `touch_scroll_shim.py` (1-finger drag-to-wheel for GTK/Electron/X11 apps).
-- **Settings GUIs**: `control_center.py` (`touch-settings`) and `keyboard_settings.py` (`touch-keyboard-settings`).
+- **Settings GUIs**: `control_center.py` (`touch-settings`) and `keyboard_settings.py` (`touch-keyboard-settings`, opens instantly maximized in Phone Mode).
+- **Crash-Recovery Watchdog**: `touch-watchdog` (runs on Termux host via `touch-boot`; retries crashed services max 5 times, 3s apart, resets after 30s healthy, notifies via `termux-notification` if exhausted).
+- **Programmatic Regression Auditor**: `regression-auditor` (`scan` / `snapshot` / `verify` AST + reverse call-graph tracer) + Pi Harness auto-hook `regression-auditor-hook.mjs`.
 
 ---
 
