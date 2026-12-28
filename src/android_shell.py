@@ -2608,9 +2608,10 @@ class TopBarStatusWindow(QWidget):
             | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setStyleSheet("background-color: rgba(18, 21, 30, 245); border-bottom: 1px solid rgba(255, 255, 255, 20);")
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setContentsMargins(2, 0, 4, 0)
+        lay.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.pill = AndroidStatusPill(self)
         self.pill.setFixedHeight(32)
         lay.addWidget(self.pill)
@@ -2626,15 +2627,14 @@ class TopBarStatusWindow(QWidget):
 
     def reposition(self):
         sw, _ = self.shell._screen_rect()
-        top_h = max(34, int(self.shell.topbar_height))
-        pw = max(140, self.pill.width())
-        ph = min(34, top_h - 4)
+        top_h = max(36, int(self.shell.topbar_height))
+        # Seamlessly fill the right 26% of the top status bar (497..672 at 672px) right next to xfce4-panel (74%)!
+        panel_end = int(round(sw * 0.74))
+        strip_w = max(self.pill.width() + 8, sw - panel_end)
+        ph = min(34, top_h - 6)
         self.pill.setFixedHeight(ph)
-        self.setFixedSize(pw, ph)
-        # Dock flush at the FAR TOP-RIGHT corner of the top status bar (true Android status bar layout!)
-        x = max(0, sw - pw - 6)
-        y = max(0, (top_h - ph) // 2)
-        self.move(x, y)
+        self.setFixedSize(strip_w, top_h)
+        self.move(max(0, sw - strip_w), 0)
         if not self.shell.immersive_fullscreen:
             self.show()
             self.raise_()

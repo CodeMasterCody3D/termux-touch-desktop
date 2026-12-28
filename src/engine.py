@@ -459,7 +459,6 @@ entry {{
     background-color: {panel_bg};
     color: {panel_fg};
     border: 1px solid {panel_border};
-    padding-right: {164 if cfg.get("ui_mode", "phone") != "desktop" else 0}px;
 }}
 .xfce4-panel button {{
     min-height: 24px;
@@ -739,9 +738,10 @@ Categories=System;
     whisker_idx = 2 if m_px <= 28 else (3 if m_px <= 36 else 4)
 
     # Top status bar (Clock | Spacer | Tray | Clipboard | Sound | Notifications)
+    panel1_len = 74 if ui_mode == "phone" else 100
     panel1_block = f"""    <property name="panel-1" type="empty">
       <property name="position" type="string" value="p=6;x=0;y=0"/>
-      <property name="length" type="double" value="100"/>
+      <property name="length" type="double" value="{panel1_len}"/>
       <property name="position-locked" type="bool" value="true"/>
       <property name="icon-size" type="uint" value="{topbar_icon}"/>
       <property name="size" type="uint" value="{topbar_size}"/>
