@@ -509,7 +509,10 @@ class TextBoxTapWatcher(QThread):
                 # and NEVER dismiss an already-open keyboard on app taps (use Nav Back ◁ or ⌄ to close).
                 if not kvis and not in_kbd and not in_nav and drag_dist <= 12.0 and press_dur <= 0.28:
                     wcls = _active_window_class()
-                    is_harness = any(k in wcls for k in ("native_trainer_desktop", "pi-harness", "hyperbolic"))
+                    # Hyperbolic Harness, Touch Settings, Keyboard Settings, and Android Shell have exact widget-level
+                    # editable focus detection via /tmp/touch-kbd-open -> NEVER guess on I-beam cursors over read-only text!
+                    if any(k in wcls for k in ("native_trainer_desktop", "pi-harness", "hyperbolic", "control_center", "keyboard_settings", "android_shell")):
+                        continue
 
                     img_ptr = xfixes.XFixesGetCursorImage(dpy)
                     is_text = False
@@ -523,11 +526,6 @@ class TextBoxTapWatcher(QThread):
                         x11.XFree(img_ptr)
                     if not is_text and ry.value > 50 and any(tc in wcls for tc in TERMINAL_CLASSES):
                         is_text = True
-
-                    # In Hyperbolic Harness, ONLY open on clean taps in the lower composer input box (>=62% height),
-                    # never on read-only chat text above it!
-                    if is_harness and is_text and ry.value < int(sh * 0.62):
-                        is_text = False
 
                     if is_text and (now - last_open) > 0.45:
                         last_open = now
