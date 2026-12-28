@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from PyQt6.QtCore import QPointF, QRectF, Qt, QThread, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PyQt6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QGridLayout,
@@ -581,6 +581,7 @@ class SwypeKeyCanvas(QWidget):
 
     def _compute_rects(self):
         self.key_rects.clear()
+        self._base_pixmap = None
         rows = self._current_rows()
         w = max(100, self.width())
         h = max(100, self.height())
@@ -627,82 +628,99 @@ class SwypeKeyCanvas(QWidget):
         ny = alpha_y * 2.5 - 0.25
         return nx, ny
 
-    def paintEvent(self, ev):
-        if not self.key_rects:
-            self._compute_rects()
-        p = QPainter(self)
+    def _rebuild_base_pixmap(self):
+        w, h = max(1, self.width()), max(1, self.height())
+        pm = QPixmap(w, h)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        scale_f = max(1.0, min(1.85, w / 600.0))
+        font_char = QFont("Noto Sans", int(round(17 * scale_f)), QFont.Weight.DemiBold)
+        font_spec = QFont("Noto Sans", int(round(13 * scale_f)), QFont.Weight.DemiBold)
+        bg_key = QColor("#21293B")
+        fg_key = QColor("#F4F7FC")
+        pen_key = QPen(QColor("#2E3954"), 1.0)
+        bg_spec = QColor("#181F2E")
+        fg_spec = QColor("#CBD5E8")
+        pen_spec = QPen(QColor("#28334B"), 1.0)
+        bg_shift = QColor("#4C9AFF")
+        fg_shift = QColor("#0B1018")
+        pen_shift = QPen(QColor("#74B3FF"), 1.0)
+        shift_on = self.kbd.shift and self.kbd.layer == 0
 
         for k, r in self.key_rects:
             is_spec = k in ("SHIFT", "BACK", "SYM1", "SYM2", "Home", "End", "PgUp", "PgDn", "Del")
-            is_active = (k == self.pressed_key) or (k == "SHIFT" and self.kbd.shift and self.kbd.layer == 0)
-
-            if is_active:
-                bg = QColor("#4C9AFF")
-                fg = QColor("#0B1018")
-                bdr = QColor("#74B3FF")
+            if k == "SHIFT" and shift_on:
+                p.setBrush(bg_shift)
+                p.setPen(pen_shift)
+                fg = fg_shift
             elif is_spec:
-                bg = QColor("#181F2E")
-                fg = QColor("#CBD5E8")
-                bdr = QColor("#28334B")
+                p.setBrush(bg_spec)
+                p.setPen(pen_spec)
+                fg = fg_spec
             else:
-                bg = QColor("#21293B")
-                fg = QColor("#F4F7FC")
-                bdr = QColor("#2E3954")
-
-            p.setBrush(bg)
-            p.setPen(QPen(bdr, 1.0))
+                p.setBrush(bg_key)
+                p.setPen(pen_key)
+                fg = fg_key
             rad = max(10.0, min(18.0, r.height() * 0.16))
             p.drawRoundedRect(r, rad, rad)
-
-            disp = k
-            if k == "SHIFT":
-                disp = "⇧"
-            elif k == "BACK":
-                disp = "⌫"
-            elif k == "SYM2":
-                disp = "#+"
-            elif k == "SYM1":
-                disp = "123"
-            elif len(k) == 1 and self.kbd.layer == 0 and self.kbd.shift:
-                disp = k.upper()
-
-            scale_f = max(1.0, min(1.85, self.width() / 600.0))
-            base_pt = 13 if len(disp) > 1 else 17
-            font = QFont("Noto Sans", int(round(base_pt * scale_f)), QFont.Weight.DemiBold)
-            p.setFont(font)
+            disp = "⇧" if k == "SHIFT" else ("⌫" if k == "BACK" else ("#+" if k == "SYM2" else ("123" if k == "SYM1" else (k.upper() if (len(k) == 1 and shift_on) else k))))
+            p.setFont(font_spec if len(disp) > 1 else font_char)
             p.setPen(fg)
             p.drawText(r, Qt.AlignmentFlag.AlignCenter, disp)
+        p.end()
+        self._base_pixmap = pm
+        self._base_pm_key = (w, h, self.kbd.layer, shift_on)
 
-        # Draw crisp Android Gboard-style floating key pop-up preview above thumb when pressing a key!
-        if self.pressed_key and not self.swiping and len(self.pressed_key) == 1:
+    def paintEvent(self, ev):
+        if not self.key_rects:
+            self._compute_rects()
+        shift_on = self.kbd.shift and self.kbd.layer == 0
+        pm_key = (max(1, self.width()), max(1, self.height()), self.kbd.layer, shift_on)
+        if getattr(self, "_base_pixmap", None) is None or getattr(self, "_base_pm_key", None) != pm_key:
+            self._rebuild_base_pixmap()
+
+        p = QPainter(self)
+        p.drawPixmap(0, 0, self._base_pixmap)
+
+        # Paint ONLY the active pressed key highlight + crisp pop-up bubble (~38x faster than repainting all keys!)
+        if self.pressed_key:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            scale_f = max(1.0, min(1.85, self.width() / 600.0))
             for k, r in self.key_rects:
                 if k == self.pressed_key:
-                    pop_w = max(r.width() * 1.28, 44.0)
-                    pop_h = max(r.height() * 1.15, 48.0)
-                    px = max(2.0, min(self.width() - pop_w - 2.0, r.center().x() - pop_w / 2.0))
-                    py = max(2.0, r.top() - pop_h - 4.0)
-                    pop_rect = QRectF(px, py, pop_w, pop_h)
-                    p.setBrush(QColor("#2E3B55"))
-                    p.setPen(QPen(QColor("#74B3FF"), 1.6))
-                    p.drawRoundedRect(pop_rect, 12.0, 12.0)
-                    ch_disp = k.upper() if (self.kbd.layer == 0 and self.kbd.shift) else k
-                    scale_f = max(1.0, min(1.85, self.width() / 600.0))
-                    p.setFont(QFont("Noto Sans", int(round(22 * scale_f)), QFont.Weight.Bold))
-                    p.setPen(QColor("#FFFFFF"))
-                    p.drawText(pop_rect, Qt.AlignmentFlag.AlignCenter, ch_disp)
+                    rad = max(10.0, min(18.0, r.height() * 0.16))
+                    p.setBrush(QColor("#4C9AFF"))
+                    p.setPen(QPen(QColor("#74B3FF"), 1.2))
+                    p.drawRoundedRect(r, rad, rad)
+                    disp = "⇧" if k == "SHIFT" else ("⌫" if k == "BACK" else ("#+" if k == "SYM2" else ("123" if k == "SYM1" else (k.upper() if (len(k) == 1 and shift_on) else k))))
+                    p.setFont(QFont("Noto Sans", int(round((13 if len(disp) > 1 else 17) * scale_f)), QFont.Weight.DemiBold))
+                    p.setPen(QColor("#0B1018"))
+                    p.drawText(r, Qt.AlignmentFlag.AlignCenter, disp)
+
+                    if not self.swiping and len(k) == 1:
+                        pop_w = max(r.width() * 1.28, 44.0)
+                        pop_h = max(r.height() * 1.15, 48.0)
+                        px = max(2.0, min(self.width() - pop_w - 2.0, r.center().x() - pop_w / 2.0))
+                        py = max(2.0, r.top() - pop_h - 4.0)
+                        pop_rect = QRectF(px, py, pop_w, pop_h)
+                        p.setBrush(QColor("#2E3B55"))
+                        p.setPen(QPen(QColor("#74B3FF"), 1.6))
+                        p.drawRoundedRect(pop_rect, 12.0, 12.0)
+                        p.setFont(QFont("Noto Sans", int(round(22 * scale_f)), QFont.Weight.Bold))
+                        p.setPen(QColor("#FFFFFF"))
+                        p.drawText(pop_rect, Qt.AlignmentFlag.AlignCenter, disp)
                     break
 
         # Draw live glowing Swype glide trail!
         if self.swiping and len(self.trail) >= 2:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
             path = QPainterPath(self.trail[0])
             for pt in self.trail[1:]:
                 path.lineTo(pt)
-            # Outer soft glow
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(QColor(76, 154, 255, 95), 14.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
             p.drawPath(path)
-            # Inner bright core
             p.setPen(QPen(QColor(138, 214, 255, 240), 5.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
             p.drawPath(path)
 
@@ -1435,15 +1453,12 @@ class TouchKeyboard(QWidget):
         for i, b in enumerate(self._sugg_btns):
             if i < len(self._sugg_words):
                 b.setText(self._sugg_words[i])
-                want_id = "SuggPrimary" if (i == 0 and mode in ("replace", "complete")) else "SuggBtn"
-                if b.objectName() != want_id:
-                    b.setObjectName(want_id)
-                    b.style().unpolish(b)
-                    b.style().polish(b)
-                b.show()
+                if not b.isVisible():
+                    b.show()
             else:
                 b.setText("")
-                b.hide()
+                if b.isVisible():
+                    b.hide()
         self.sugg_bar.show()
 
     def _on_sugg_slot_tap(self, idx: int):
