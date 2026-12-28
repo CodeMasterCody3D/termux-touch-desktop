@@ -70,6 +70,8 @@ def _load_live_kbd_cfg() -> Dict:
         "tap_outside_to_hide": True,
         "auto_hide_on_android_kbd": True,
         "use_fast_xtest": True,
+        "haptic_enabled": True,
+        "haptic_ms": 18,
     }
     if KBD_CFG_PATH.is_file():
         try:
@@ -295,6 +297,79 @@ class FastX11Injector:
 
 
 _INJECTOR: Optional[FastX11Injector] = None
+
+
+class HapticEngine:
+    """Zero-lag coalescing background thread for crisp Android taptic keypress vibration via termux-vibrate."""
+
+    def __init__(self):
+        import threading
+        self._ev = threading.Event()
+        self._dur_ms = 18
+        self._last_fire = 0.0
+        self._vib_bin = str(TERMUX_BIN / "termux-vibrate")
+        self._arun = None
+        for cand in (Path.home() / ".local" / "bin" / "arun", Path("/usr/local/bin/arun")):
+            if cand.exists() and os.access(cand, os.X_OK):
+                self._arun = str(cand)
+                break
+        self._available = os.path.exists(self._vib_bin)
+        if self._available:
+            t = threading.Thread(target=self._loop, daemon=True)
+            t.start()
+
+    def pulse(self, dur_ms: int = 18):
+        if not self._available:
+            return
+        self._dur_ms = max(8, min(50, int(dur_ms)))
+        self._ev.set()
+
+    def _loop(self):
+        in_proot = os.path.exists("/etc/debian_version")
+        while True:
+            self._ev.wait()
+            self._ev.clear()
+            now = time.monotonic()
+            if (now - self._last_fire) < 0.035:
+                continue
+            self._last_fire = now
+            cmd = [self._vib_bin, "-f", "-d", str(self._dur_ms)]
+            if in_proot and self._arun:
+                cmd = [self._arun] + cmd
+            try:
+                subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.2)
+            except Exception:
+                pass
+
+
+_HAPTIC: Optional[HapticEngine] = None
+
+
+def trigger_haptic(dur_ms: int = 18):
+    global _HAPTIC
+    if _HAPTIC is None:
+        _HAPTIC = HapticEngine()
+    _HAPTIC.pulse(dur_ms)
+
+
+def trigger_android_soft_keyboard():
+    """Open/toggle the real Android soft keyboard inside Termux:X11 via arun + am broadcast."""
+    am_bin = str(TERMUX_BIN / "am")
+    if not os.path.exists(am_bin):
+        return False
+    in_proot = os.path.exists("/etc/debian_version")
+    arun = None
+    for cand in (Path.home() / ".local" / "bin" / "arun", Path("/usr/local/bin/arun")):
+        if cand.exists() and os.access(cand, os.X_OK):
+            arun = str(cand)
+            break
+    args = [am_bin, "broadcast", "-p", "com.termux.x11", "-a", "com.termux.x11.ACTION_CUSTOM", "--es", "what", "toggle soft keyboard"]
+    cmd = ([arun] + args) if (in_proot and arun) else args
+    try:
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
+    except Exception:
+        return False
 
 
 def _get_injector() -> FastX11Injector:
@@ -882,9 +957,27 @@ class TouchKeyboard(QWidget):
         self.poll_timer.start(120)
 
         self.watcher = TextBoxTapWatcher(self._kbd_rect, self._screen_h, self.nav_height)
-        self.watcher.text_tapped.connect(lambda: self.show_keyboard() if self.kbd_cfg.get("auto_open_on_textbox", True) else None)
+        self.watcher.text_tapped.connect(self._on_textbox_tapped)
         self.watcher.outside_tapped.connect(lambda: self.hide_keyboard() if self.kbd_cfg.get("tap_outside_to_hide", True) else None)
         self.watcher.start()
+
+    def _on_textbox_tapped(self):
+        if not self.kbd_cfg.get("auto_open_on_textbox", True):
+            return
+        # If user switched to Android Keyboard mode in Touch Settings, trigger the real Android soft keyboard!
+        try:
+            cfg_p = Path.home() / ".config" / "touch-desktop" / "config.json"
+            if cfg_p.exists() and json.loads(cfg_p.read_text(encoding="utf-8")).get("keyboard_mode") == "android":
+                trigger_android_soft_keyboard()
+                return
+        except Exception:
+            pass
+        self.show_keyboard()
+
+    def _haptic_tap(self, factor: float = 1.0):
+        if self.kbd_cfg.get("haptic_enabled", True):
+            ms = int(round(int(self.kbd_cfg.get("haptic_ms", 18)) * factor))
+            trigger_haptic(ms)
         self._apply_live_cfg(initial=True)
 
     def _build_emoji_page(self) -> QWidget:
@@ -1011,6 +1104,7 @@ class TouchKeyboard(QWidget):
             self.hacker_lay.addLayout(hl)
 
     def _on_hacker_key(self, val: str):
+        self._haptic_tap(0.9)
         if val == "__CTRL__":
             self.ctrl = not self.ctrl
             self.btn_ctrl.setChecked(self.ctrl)
@@ -1156,6 +1250,7 @@ class TouchKeyboard(QWidget):
             self.btn_emoji.setText("ABC")
 
     def _on_space(self):
+        self._haptic_tap(1.0)
         send_x11_key("space", self._mods())
         if self.current_word_buf:
             self.swype_decoder.learn(self.prev_word, self.current_word_buf)
@@ -1169,6 +1264,7 @@ class TouchKeyboard(QWidget):
 
     def _on_enter_long_press(self):
         self._enter_long_fired = True
+        self._haptic_tap(1.35)
         # Long-pressing Enter (↵) inserts a clean Shift+Return newline for paragraphs!
         send_x11_key("Return", ["shift"])
         self._clear_oneshot_mods()
@@ -1186,6 +1282,7 @@ class TouchKeyboard(QWidget):
         self._on_enter()
 
     def _on_enter(self):
+        self._haptic_tap(1.1)
         send_x11_key("Return", self._mods())
         self._clear_oneshot_mods()
         if self.current_word_buf:
@@ -1225,6 +1322,7 @@ class TouchKeyboard(QWidget):
         self.btn_mic.setText("Mic")
 
     def _emit_char(self, ch: str):
+        self._haptic_tap(1.0)
         self.last_swyped_len = 0
         if self.ctrl or self.alt:
             send_x11_key(ch.lower(), self._mods())
@@ -1243,6 +1341,7 @@ class TouchKeyboard(QWidget):
         self._clear_oneshot_mods()
 
     def handle_key_tap(self, k: str):
+        self._haptic_tap(1.0)
         if k == "SHIFT":
             self.shift = not self.shift
             self.canvas.update()

@@ -48,6 +48,8 @@ DEFAULT_KBD_CFG: Dict[str, Any] = {
     "tap_outside_to_hide": True,
     "auto_hide_on_android_kbd": True,
     "use_fast_xtest": True,
+    "haptic_enabled": True,
+    "haptic_ms": 18,
 }
 
 
@@ -322,7 +324,14 @@ class KeyboardSettingsWindow(QMainWindow):
         self.chk_xtest = QCheckBox("Use ultra-fast in-process libXtst key injection (Recommended)")
         self.chk_xtest.setMinimumHeight(40)
         self.chk_xtest.toggled.connect(lambda v: self.cfg.__setitem__("use_fast_xtest", v))
-        for wdg in (self.chk_auto_open, self.chk_tap_out, self.chk_android_hide, self.chk_xtest):
+        self.chk_haptic = QCheckBox("Haptic / Taptic vibration on keypress")
+        self.chk_haptic.setMinimumHeight(40)
+        self.chk_haptic.toggled.connect(lambda v: self.cfg.__setitem__("haptic_enabled", v))
+        self.sl_haptic_ms = LabeledSlider(
+            "Vibration Strength", 10, 40, "ms",
+            lambda v: self.cfg.__setitem__("haptic_ms", v),
+        )
+        for wdg in (self.chk_auto_open, self.chk_tap_out, self.chk_android_hide, self.chk_xtest, self.chk_haptic, self.sl_haptic_ms):
             l1.addWidget(wdg)
         lay.addWidget(c1)
 
@@ -356,6 +365,8 @@ class KeyboardSettingsWindow(QMainWindow):
         self.chk_tap_out.setChecked(bool(self.cfg["tap_outside_to_hide"]))
         self.chk_android_hide.setChecked(bool(self.cfg["auto_hide_on_android_kbd"]))
         self.chk_xtest.setChecked(bool(self.cfg["use_fast_xtest"]))
+        self.chk_haptic.setChecked(bool(self.cfg.get("haptic_enabled", True)))
+        self.sl_haptic_ms.set_value(int(self.cfg.get("haptic_ms", 18)))
 
     def _toast(self, msg: str):
         self.toast_lbl.setText(msg)

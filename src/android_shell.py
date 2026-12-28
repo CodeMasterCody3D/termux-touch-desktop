@@ -1447,9 +1447,9 @@ class HomeOverlay(QWidget):
             tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
             tb.setText(short_label)
             tb.setIcon(resolve_icon(ic_name, short_label))
-            tb.setIconSize(QSize(40, 40))
+            tb.setIconSize(QSize(52, 52))
             tb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            tb.setMinimumHeight(70)
+            tb.setMinimumHeight(84)
             tb.clicked.connect(lambda checked, c=cmd: self._open_app(c, False))
             fav_lay.addWidget(tb)
         lay.addWidget(fav_bar)
@@ -1551,8 +1551,8 @@ class HomeOverlay(QWidget):
             label = app["name"][:12] + "…" if len(app["name"]) > 13 else app["name"]
             tb.setText(label)
             tb.setIcon(resolve_icon(app["icon"], app["name"]))
-            tb.setIconSize(QSize(46, 46))
-            tb.setMinimumHeight(86)
+            tb.setIconSize(QSize(60, 60))
+            tb.setMinimumHeight(102)
             tb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             tb.clicked.connect(lambda checked, c=app["exec"], t=app["terminal"]: self._open_app(c, t))
             self.home_grid.addWidget(tb, idx // 4, idx % 4)
@@ -1571,9 +1571,9 @@ class HomeOverlay(QWidget):
             label = app["name"][:10] + "…" if len(app["name"]) > 11 else app["name"]
             tb.setText(label)
             tb.setIcon(resolve_android_icon(app["package"], app["name"]))
-            tb.setIconSize(QSize(44, 44))
+            tb.setIconSize(QSize(54, 54))
             tb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            tb.setMinimumHeight(74)
+            tb.setMinimumHeight(88)
             tb.clicked.connect(
                 lambda checked, pkg=app["package"], nm=app["name"], act=app.get("activity", ""): self._open_android_app(pkg, nm, act)
             )
@@ -1652,8 +1652,8 @@ class HomeOverlay(QWidget):
                 label = app["name"][:12] + "…" if len(app["name"]) > 13 else app["name"]
                 tb.setText(label)
                 tb.setIcon(resolve_android_icon(app["package"], app["name"]))
-                tb.setIconSize(QSize(44, 44))
-                tb.setMinimumHeight(84)
+                tb.setIconSize(QSize(60, 60))
+                tb.setMinimumHeight(102)
                 tb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
                 tb.clicked.connect(
                     lambda checked, pkg=app["package"], nm=app["name"], act=app.get("activity", ""): self._open_android_app(pkg, nm, act)
@@ -1673,8 +1673,8 @@ class HomeOverlay(QWidget):
                 label = label[:12] + "…"
             tb.setText(label)
             tb.setIcon(resolve_icon(app["icon"], app["name"]))
-            tb.setIconSize(QSize(42, 42))
-            tb.setMinimumHeight(82)
+            tb.setIconSize(QSize(60, 60))
+            tb.setMinimumHeight(102)
             tb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             tb.clicked.connect(lambda checked, c=app["exec"], t=app["terminal"]: self._open_app(c, t))
             self.grid.addWidget(tb, tile_idx // cols, tile_idx % cols)
@@ -1693,8 +1693,8 @@ class HomeOverlay(QWidget):
                 label = app["name"][:12] + "…" if len(app["name"]) > 13 else app["name"]
                 tb.setText(label)
                 tb.setIcon(resolve_android_icon(app["package"], app["name"]))
-                tb.setIconSize(QSize(44, 44))
-                tb.setMinimumHeight(84)
+                tb.setIconSize(QSize(60, 60))
+                tb.setMinimumHeight(102)
                 tb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
                 tb.clicked.connect(
                     lambda checked, pkg=app["package"], nm=app["name"], act=app.get("activity", ""): self._open_android_app(pkg, nm, act)

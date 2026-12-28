@@ -35,8 +35,18 @@ class XFixesCursorImage(ctypes.Structure):
     ]
 
 
+def _find_arun() -> Optional[str]:
+    for cand in (os.path.expanduser("~/.local/bin/arun"), "/usr/local/bin/arun"):
+        if os.path.exists(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
 def detect_android_bridge() -> Optional[str]:
-    """Return 'rish' if Shizuku rish is available, 'adb' if a local ADB device is attached, else None."""
+    """Return 'arun_am' (zero-ADB Termux:X11 broadcast), 'rish' (Shizuku), or 'adb'."""
+    if os.path.exists("/data/data/com.termux/files/usr/bin/am"):
+        if not os.path.exists("/etc/debian_version") or _find_arun():
+            return "arun_am"
     if shutil.which("rish") or os.path.exists("/data/data/com.termux/files/usr/bin/rish"):
         return "rish"
     if shutil.which("adb"):
@@ -52,7 +62,14 @@ def detect_android_bridge() -> Optional[str]:
 
 def trigger_android_keyboard(bridge: str) -> bool:
     try:
-        if bridge == "rish":
+        if bridge == "arun_am":
+            am_bin = "/data/data/com.termux/files/usr/bin/am"
+            args = [am_bin, "broadcast", "-p", "com.termux.x11", "-a", "com.termux.x11.ACTION_CUSTOM", "--es", "what", "toggle soft keyboard"]
+            arun = _find_arun() if os.path.exists("/etc/debian_version") else None
+            cmd = ([arun] + args) if arun else args
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=2.5)
+            return r.returncode == 0
+        elif bridge == "rish":
             r = subprocess.run(["rish", "-c", "input keyevent 4"], capture_output=True, timeout=2)
             return r.returncode == 0
         elif bridge == "adb":
