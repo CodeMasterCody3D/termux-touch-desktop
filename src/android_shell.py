@@ -1436,8 +1436,10 @@ class HomeOverlay(QWidget):
         fav_bar = QFrame()
         fav_bar.setObjectName("FavDock")
         fav_lay = QHBoxLayout(fav_bar)
-        fav_lay.setContentsMargins(8, 8, 8, 8)
-        fav_lay.setSpacing(6)
+        fav_lay.setContentsMargins(6, 8, 6, 8)
+        fav_lay.setSpacing(4)
+        self._dock_btns: List[QToolButton] = []
+        dock_ic = max(42, int(round(self._home_icon_px() * 0.78)))
         for short_label, match_name, fallback_cmd, fallback_icon in PINNED_KEYWORDS:
             app_match = next((a for a in self.all_apps if match_name.lower() in a["name"].lower()), None)
             cmd = app_match["exec"] if app_match else fallback_cmd
@@ -1447,13 +1449,28 @@ class HomeOverlay(QWidget):
             tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
             tb.setText(short_label)
             tb.setIcon(resolve_icon(ic_name, short_label))
-            tb.setIconSize(QSize(52, 52))
+            tb.setIconSize(QSize(dock_ic, dock_ic))
             tb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            tb.setMinimumHeight(84)
+            tb.setMinimumHeight(dock_ic + 28)
             tb.clicked.connect(lambda checked, c=cmd: self._open_app(c, False))
             fav_lay.addWidget(tb)
+            self._dock_btns.append(tb)
         lay.addWidget(fav_bar)
         return page
+
+    def _home_icon_px(self) -> int:
+        """Read user-configured Home/Drawer app icon size (default 84px = true Samsung One UI size)."""
+        try:
+            v = int(engine.load_config().get("home_icon_size", 84))
+            return max(48, min(112, v))
+        except Exception:
+            return 84
+
+    def _refresh_dock_icon_sizes(self):
+        dock_ic = max(42, int(round(self._home_icon_px() * 0.78)))
+        for tb in getattr(self, "_dock_btns", []):
+            tb.setIconSize(QSize(dock_ic, dock_ic))
+            tb.setMinimumHeight(dock_ic + 28)
 
     def _build_drawer_page(self) -> QWidget:
         page = QWidget()
@@ -1544,6 +1561,7 @@ class HomeOverlay(QWidget):
             if a["name"] not in used:
                 chosen.append(a)
                 used.add(a["name"])
+        ic_px = self._home_icon_px()
         for idx, app in enumerate(chosen[:8]):
             tb = QToolButton()
             tb.setObjectName("AppTile")
@@ -1551,11 +1569,12 @@ class HomeOverlay(QWidget):
             label = app["name"][:12] + "…" if len(app["name"]) > 13 else app["name"]
             tb.setText(label)
             tb.setIcon(resolve_icon(app["icon"], app["name"]))
-            tb.setIconSize(QSize(60, 60))
-            tb.setMinimumHeight(102)
+            tb.setIconSize(QSize(ic_px, ic_px))
+            tb.setMinimumHeight(ic_px + 34)
             tb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             tb.clicked.connect(lambda checked, c=app["exec"], t=app["terminal"]: self._open_app(c, t))
             self.home_grid.addWidget(tb, idx // 4, idx % 4)
+        self._refresh_dock_icon_sizes()
         self._populate_home_android_quick()
 
     def _populate_home_android_quick(self):
@@ -1564,6 +1583,7 @@ class HomeOverlay(QWidget):
             w = item.widget()
             if w:
                 w.deleteLater()
+        q_ic = max(44, int(round(self._home_icon_px() * 0.80)))
         for app in android_bridge.get_quick_android_apps():
             tb = QToolButton()
             tb.setObjectName("AppTile")
@@ -1571,9 +1591,9 @@ class HomeOverlay(QWidget):
             label = app["name"][:10] + "…" if len(app["name"]) > 11 else app["name"]
             tb.setText(label)
             tb.setIcon(resolve_android_icon(app["package"], app["name"]))
-            tb.setIconSize(QSize(54, 54))
+            tb.setIconSize(QSize(q_ic, q_ic))
             tb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            tb.setMinimumHeight(88)
+            tb.setMinimumHeight(q_ic + 30)
             tb.clicked.connect(
                 lambda checked, pkg=app["package"], nm=app["name"], act=app.get("activity", ""): self._open_android_app(pkg, nm, act)
             )
@@ -1651,9 +1671,10 @@ class HomeOverlay(QWidget):
                 tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
                 label = app["name"][:12] + "…" if len(app["name"]) > 13 else app["name"]
                 tb.setText(label)
+                ic_px = self._home_icon_px()
                 tb.setIcon(resolve_android_icon(app["package"], app["name"]))
-                tb.setIconSize(QSize(60, 60))
-                tb.setMinimumHeight(102)
+                tb.setIconSize(QSize(ic_px, ic_px))
+                tb.setMinimumHeight(ic_px + 34)
                 tb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
                 tb.clicked.connect(
                     lambda checked, pkg=app["package"], nm=app["name"], act=app.get("activity", ""): self._open_android_app(pkg, nm, act)
@@ -1662,6 +1683,7 @@ class HomeOverlay(QWidget):
                 self.grid.addWidget(tb, idx // cols, idx % cols)
             return
 
+        ic_px = self._home_icon_px()
         filtered = [a for a in self.all_apps if (not q or q in a["name"].lower())]
         tile_idx = 0
         for app in filtered:
@@ -1673,8 +1695,8 @@ class HomeOverlay(QWidget):
                 label = label[:12] + "…"
             tb.setText(label)
             tb.setIcon(resolve_icon(app["icon"], app["name"]))
-            tb.setIconSize(QSize(60, 60))
-            tb.setMinimumHeight(102)
+            tb.setIconSize(QSize(ic_px, ic_px))
+            tb.setMinimumHeight(ic_px + 34)
             tb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             tb.clicked.connect(lambda checked, c=app["exec"], t=app["terminal"]: self._open_app(c, t))
             self.grid.addWidget(tb, tile_idx // cols, tile_idx % cols)
@@ -1693,8 +1715,8 @@ class HomeOverlay(QWidget):
                 label = app["name"][:12] + "…" if len(app["name"]) > 13 else app["name"]
                 tb.setText(label)
                 tb.setIcon(resolve_android_icon(app["package"], app["name"]))
-                tb.setIconSize(QSize(60, 60))
-                tb.setMinimumHeight(102)
+                tb.setIconSize(QSize(ic_px, ic_px))
+                tb.setMinimumHeight(ic_px + 34)
                 tb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
                 tb.clicked.connect(
                     lambda checked, pkg=app["package"], nm=app["name"], act=app.get("activity", ""): self._open_android_app(pkg, nm, act)
@@ -2628,8 +2650,8 @@ class TopBarStatusWindow(QWidget):
     def reposition(self):
         sw, _ = self.shell._screen_rect()
         top_h = max(36, int(self.shell.topbar_height))
-        # Seamlessly fill the right 26% of the top status bar (497..672 at 672px) right next to xfce4-panel (74%)!
-        panel_end = int(round(sw * 0.74))
+        # Seamlessly fill the right 29% of the top status bar right next to xfce4-panel (71%) so bell never clips!
+        panel_end = int(round(sw * 0.71))
         strip_w = max(self.pill.width() + 8, sw - panel_end)
         ph = min(34, top_h - 6)
         self.pill.setFixedHeight(ph)
@@ -3159,6 +3181,10 @@ class AndroidShell(QWidget):
                                 x11_refit_maximized_window(awid)
                         except Exception:
                             pass
+            if forced_reload:
+                self.home_overlay._populate_home_featured()
+                if self.home_overlay._in_drawer:
+                    self.home_overlay._populate_grid(self.home_overlay.search.text())
             self.home_overlay.apply_screen_geometry(sw, sh, self.topbar_height, self.nav_height)
             if self.recents_overlay.isVisible():
                 self.recents_overlay.setGeometry(0, self.topbar_height, sw, sh - self.topbar_height - self.nav_height)

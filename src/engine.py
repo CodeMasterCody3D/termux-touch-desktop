@@ -83,6 +83,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "mono_family": "0xProto Nerd Font Mono",
     "normalize_icons": True,
     "icon_size": 40,
+    "home_icon_size": 84,
     "desktop_icon_size": 44,
     "panel_icon_size": 36,
     "menu_icon_size": 32,
@@ -738,7 +739,7 @@ Categories=System;
     whisker_idx = 2 if m_px <= 28 else (3 if m_px <= 36 else 4)
 
     # Top status bar (Clock | Spacer | Tray | Clipboard | Sound | Notifications)
-    panel1_len = 74 if ui_mode == "phone" else 100
+    panel1_len = 71 if ui_mode == "phone" else 100
     panel1_block = f"""    <property name="panel-1" type="empty">
       <property name="position" type="string" value="p=6;x=0;y=0"/>
       <property name="length" type="double" value="{panel1_len}"/>

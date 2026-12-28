@@ -326,6 +326,12 @@ class TouchControlCenter(QMainWindow):
         )
         cl.addWidget(self.master_icon_slider)
 
+        self.home_icon_slider = TouchSliderRow(
+            "Home / Drawer App Icon Size", 48, 112, int(self.cfg.get("home_icon_size", 84)), " px", step=4,
+            on_change=lambda v: self._set_cfg("home_icon_size", v),
+        )
+        cl.addWidget(self.home_icon_slider)
+
         self.icon_summary_lbl = QLabel()
         self.icon_summary_lbl.setObjectName("CardSub")
         cl.addWidget(self.icon_summary_lbl)
@@ -658,6 +664,7 @@ class TouchControlCenter(QMainWindow):
         self.btn_kbd_android.setChecked(kbd_mode == "android")
         self._refresh_bridge_status()
         self.nav_height_slider.set_value(int(self.cfg.get("nav_bar_height", 124)))
+        self.home_icon_slider.set_value(int(self.cfg.get("home_icon_size", 84)))
         self.dock_slider.set_value(self.cfg["dock_size"])
         self.topbar_slider.set_value(self.cfg["topbar_size"])
         self.chk_autohide.setChecked(bool(self.cfg.get("autohide_dock", False)))
@@ -729,11 +736,15 @@ class TouchControlCenter(QMainWindow):
             self._toast(msg)
 
     def _launch_tool(self, cmd: list[str]):
-        env = engine.get_xfce_dbus_env()
         exe = cmd[0]
         tbin = engine.TERMUX_BIN / exe
         if tbin.exists():
-            cmd = [str(tbin)] + cmd[1:]
+            ok = engine.launch_on_termux_host([str(tbin)] + cmd[1:])
+            if not ok:
+                self._toast(f"Failed to launch {exe}")
+            return
+        env = engine.get_xfce_dbus_env()
+        env.pop("LD_PRELOAD", None)
         try:
             subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         except Exception as e:
