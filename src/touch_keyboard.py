@@ -980,6 +980,7 @@ class TouchKeyboard(QWidget):
 
         self._apply_style()
         self._refresh_next_word_bar()
+        self._sync_cached_bounds()
 
         self.poll_timer = QTimer(self)
         self.poll_timer.timeout.connect(self._poll_signals)
@@ -1669,6 +1670,7 @@ class TouchKeyboard(QWidget):
         # Auto-hide Linux keyboard immediately if the Android soft keyboard pops up,
         # and cleanly re-lock exact fixed size if the phone rotates!
         sw, sh = self._screen_size()
+        self._cached_screen_h = sh
         prev_w, prev_h = self._last_screen_wh
         if (sw, sh) != (prev_w, prev_h):
             self._last_screen_wh = (sw, sh)
@@ -1685,7 +1687,7 @@ class TouchKeyboard(QWidget):
                 OPEN_SIGNAL_FILE.unlink()
             except OSError:
                 pass
-            self.show_keyboard()
+            self._on_textbox_tapped()
         if HIDE_SIGNAL_FILE.exists():
             try:
                 HIDE_SIGNAL_FILE.unlink()
