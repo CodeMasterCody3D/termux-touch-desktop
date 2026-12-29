@@ -6,10 +6,12 @@ import android.app.usage.UsageStatsManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.os.Bundle;
 import android.os.Environment;
+import android.provider.Settings;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -73,7 +75,20 @@ public class HomeActivity extends Activity {
         }, "NotifyLinuxHome").start();
     }
 
+    private void ensureTx11StartedSinceBoot() {
+        try {
+            int curBoot = Settings.Global.getInt(getContentResolver(), Settings.Global.BOOT_COUNT, -1);
+            SharedPreferences sp = getSharedPreferences("touch_desktop_boot", MODE_PRIVATE);
+            int lastBoot = sp.getInt("last_boot_count", -2);
+            if (curBoot != lastBoot) {
+                sp.edit().putInt("last_boot_count", curBoot).apply();
+                BootReceiver.triggerTermuxAutostart(this);
+            }
+        } catch (Exception ignored) {}
+    }
+
     private void launchTouchDesktop() {
+        ensureTx11StartedSinceBoot();
         notifyLinuxShellGoHome();
         try {
             Intent x11 = new Intent(Intent.ACTION_MAIN);
@@ -81,14 +96,7 @@ public class HomeActivity extends Activity {
             x11.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
             startActivity(x11);
         } catch (Exception e) {
-            // Fallback: trigger tx11start inside Termux via RUN_COMMAND
-            try {
-                Intent run = new Intent("com.termux.RUN_COMMAND");
-                run.setClassName("com.termux", "com.termux.app.RunCommandService");
-                run.putExtra("com.termux.RUN_COMMAND_PATH", "/data/data/com.termux/files/usr/bin/tx11start");
-                run.putExtra("com.termux.RUN_COMMAND_BACKGROUND", true);
-                startService(run);
-            } catch (Exception ignored) {}
+            BootReceiver.triggerTermuxAutostart(this);
         }
     }
 

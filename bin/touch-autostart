@@ -1,0 +1,35 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Auto-start Termux Touch Desktop (tx11start) safely on phone boot.
+# Idempotent: does nothing if xfce4-session or termux-x11 is already running.
+
+export PATH="/data/data/com.termux/files/usr/bin:$HOME/.local/bin:$PATH"
+export HOME="/data/data/com.termux/files/home"
+export TMPDIR="/data/data/com.termux/files/usr/tmp"
+LOG="$TMPDIR/touch-autostart.log"
+
+log() {
+  printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"
+}
+
+# Acquire wake lock so Android doesn't sleep mid-boot
+command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock 2>/dev/null || true
+
+# Skip if desktop / Termux:X11 is already running
+if pgrep -f "xfce4-session" >/dev/null 2>&1 && pgrep -f "termux-x11|com.termux.x11" >/dev/null 2>&1; then
+  log "tx11start already running -> skipping"
+  exit 0
+fi
+
+# Prevent duplicate concurrent boot triggers
+LOCK="$TMPDIR/touch-autostart.lock"
+if [ -f "$LOCK" ]; then
+  AGE=$(( $(date +%s) - $(stat -c %Y "$LOCK" 2>/dev/null || echo 0) ))
+  if [ "$AGE" -lt 25 ]; then
+    log "autostart lock active (${AGE}s) -> skipping duplicate trigger"
+    exit 0
+  fi
+fi
+touch "$LOCK"
+
+log "Starting Termux Touch Desktop via tx11start..."
+setsid /data/data/com.termux/files/usr/bin/tx11start >> "$LOG" 2>&1 </dev/null &
