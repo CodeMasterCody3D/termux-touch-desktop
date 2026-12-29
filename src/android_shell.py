@@ -452,11 +452,75 @@ def x11_send_wm_state_maximize(wid_hex: str, add: bool = True) -> bool:
         return False
 
 
+def x11_unlock_min_size(wid_hex: str) -> None:
+    """Clear overly large WM_NORMAL_HINTS min_width/min_height (e.g. OrcaSlicer's 2120x1300) so XFWM4 can maximize it on a phone."""
+    import ctypes
+    try:
+        wid_int = int(wid_hex, 16) if str(wid_hex).startswith("0x") else int(wid_hex)
+    except Exception:
+        return
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XAllocSizeHints.restype = ctypes.c_void_p
+        x11.XGetWMNormalHints.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
+        x11.XSetWMNormalHints.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p]
+        x11.XFree.argtypes = [ctypes.c_void_p]
+        x11.XFlush.argtypes = [ctypes.c_void_p]
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+        class _XSizeHints(ctypes.Structure):
+            _fields_ = [
+                ("flags", ctypes.c_long),
+                ("x", ctypes.c_int), ("y", ctypes.c_int),
+                ("width", ctypes.c_int), ("height", ctypes.c_int),
+                ("min_width", ctypes.c_int), ("min_height", ctypes.c_int),
+                ("max_width", ctypes.c_int), ("max_height", ctypes.c_int),
+                ("width_inc", ctypes.c_int), ("height_inc", ctypes.c_int),
+                ("min_aspect_x", ctypes.c_int), ("min_aspect_y", ctypes.c_int),
+                ("max_aspect_x", ctypes.c_int), ("max_aspect_y", ctypes.c_int),
+                ("base_width", ctypes.c_int), ("base_height", ctypes.c_int),
+                ("win_gravity", ctypes.c_int),
+            ]
+
+        dpy = x11.XOpenDisplay(os.environ.get("DISPLAY", ":0.0").encode())
+        if not dpy:
+            return
+        hints_ptr = x11.XAllocSizeHints()
+        if not hints_ptr:
+            x11.XCloseDisplay(dpy)
+            return
+        supplied = ctypes.c_long(0)
+        ok = x11.XGetWMNormalHints(dpy, wid_int, hints_ptr, ctypes.byref(supplied))
+        if ok:
+            h = ctypes.cast(hints_ptr, ctypes.POINTER(_XSizeHints)).contents
+            PMinSize = 1 << 4
+            PBaseSize = 1 << 8
+            changed = False
+            if (h.flags & PMinSize) and (h.min_width > 420 or h.min_height > 420):
+                h.min_width = min(h.min_width, 320)
+                h.min_height = min(h.min_height, 320)
+                changed = True
+            if (h.flags & PBaseSize) and (h.base_width > 420 or h.base_height > 420):
+                h.base_width = min(h.base_width, 320)
+                h.base_height = min(h.base_height, 320)
+                changed = True
+            if changed:
+                x11.XSetWMNormalHints(dpy, wid_int, hints_ptr)
+                x11.XFlush(dpy)
+        x11.XFree(hints_ptr)
+        x11.XCloseDisplay(dpy)
+    except Exception:
+        pass
+
+
 def x11_maximize_window(wid_hex: str) -> None:
     env = dict(os.environ)
     env.setdefault("DISPLAY", ":0.0")
     wid = _wid_dec(wid_hex)
     try:
+        x11_unlock_min_size(wid_hex)
         subprocess.run([XDOTOOL, "windowstate", "--remove", "ABOVE", wid], env=env, capture_output=True, timeout=1.2)
         if not x11_send_wm_state_maximize(wid_hex, add=True):
             subprocess.run([XDOTOOL, "windowstate", "--add", "MAXIMIZED_VERT", wid], env=env, capture_output=True, timeout=1.2)

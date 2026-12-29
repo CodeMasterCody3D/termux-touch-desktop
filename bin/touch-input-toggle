@@ -1,17 +1,17 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# Toggle Termux:X11 input mode between Simulated touchscreen and Trackpad
+# Toggle Termux:X11 input mode between Direct touch and Trackpad
 PREF="/data/data/com.termux/files/usr/bin/termux-x11-preference"
 NOTIFY="/data/data/com.termux/files/usr/bin/notify-send"
 
 CUR=$("$PREF" list 2>/dev/null | grep '"touchMode"' | cut -d'"' -f4)
-if [ "$CUR" = "Trackpad" ]; then
-  NEXT="Simulated touchscreen"
-  LABEL="Direct Touchscreen Mode"
-  ICON="input-tablet"
-else
+if [ "$CUR" = "Direct touch" ]; then
   NEXT="Trackpad"
   LABEL="Mouse Trackpad Mode"
   ICON="input-mouse"
+else
+  NEXT="Direct touch"
+  LABEL="Direct Touchscreen Mode"
+  ICON="input-tablet"
 fi
 
 "$PREF" "touchMode:$NEXT" >/dev/null 2>&1 || true

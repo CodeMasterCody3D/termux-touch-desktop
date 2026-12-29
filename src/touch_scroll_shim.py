@@ -30,6 +30,12 @@ SKIP_CLASSES = (
     "touch_keyboard.py",
     "xfce4-panel",
     "xfdesktop",
+    "prusa-slicer",
+    "prusaslicer",
+    "orca-slicer",
+    "orcaslicer",
+    "freecad",
+    "blender",
 )
 
 
